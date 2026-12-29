@@ -5,3 +5,6 @@ build/
 
 # macOS
 .DS_Store
+
+# 版本快照包
+dist/
