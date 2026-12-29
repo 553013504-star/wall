@@ -50,8 +50,11 @@
 - 电源开关：`mug.png`（透明底黑杯）画在壁纸层同一个 `NSWindow` 里，另配一只与杯子同尺寸的命中窗接点击；
   关机时 `render()` 不再等视频帧，直接把预先画好的"黑玻璃" `CIImage` 走同一条透视链路，所以关机画面也严丝合缝贴在墙上。
 - 分辨率自适应：`config.json` 里的所有坐标都是"点"，并额外记着写下它们时的屏幕大小（`refW` / `refH`）。
-  换显示器或改系统"缩放"后，`TVConfig.fit(to:)` 会按比例把电视四角、杯子、射灯、幕布整体换算到新屏幕并写回，
-  不会再出现电视、马克杯跑到屏幕外面、只剩卷轴盒孤零零挂在半空的情况。
+  启动时会跑 `TVConfig.fit(to:)`；运行中改系统"缩放"、换显示器、分辨率变化，也会收到
+  `NSApplication.didChangeScreenParametersNotification` 后立刻按比例换算电视四角、杯子、射灯、幕布并 `execv` 自重启重建窗口
+  （PID 不变，重启时带 `WALLTV_RELAUNCH=1` 绕过单实例保护）。
+  所以不会再有"电视、马克杯跑到屏幕外、只剩卷轴盒孤零零挂在半空"这种情况；
+  需要手动强制重算时：`touch "~/Library/Application Support/WallTV/screenfit.on"` 或双击 `摆在当前屏幕.command`。
 - 单实例保护：开机自启（LaunchAgent）和手动双击同时触发时，后启动的一只直接退出，不会叠出两套窗口。
 - 画面每帧用 `CIPerspectiveTransform` 把「机身 + 直播帧（+ 频道名横幅）」整块变形后作为 `CALayer.contents` 贴回，避免 `CATransform3D` 的坐标约定坑。
 - 声音开关直接用壁纸里原有的两只吸顶射灯的灯光做指示：灯态贴图是从壁纸原图裁下来的，

@@ -938,6 +938,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     let dropDuration: CFTimeInterval = 2.2
     let liftDuration: CFTimeInterval = 1.6
     let curtainFlag = ("~/Library/Application Support/WallTV/curtain.on" as NSString).expandingTildeInPath
+    /// 手动的"重新适配屏幕"入口：touch 一下就按当前屏幕重算全部坐标并重启
+    let screenNudgeFlag = ("~/Library/Application Support/WallTV/screenfit.on" as NSString).expandingTildeInPath
     private var editing = false
     private var globalMonitor: Any?
     private var globalTaps: [Date] = []
@@ -997,10 +999,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 只允许一只实例：开机自启 + 手动打开同时发生时，别叠出两套窗口
+        // 自我重启（execv）会带着这个环境变量回来，那种情况要放行
+        let isRelaunch = ProcessInfo.processInfo.environment["WALLTV_RELAUNCH"] == "1"
+        unsetenv("WALLTV_RELAUNCH")
         let me = ProcessInfo.processInfo.processIdentifier
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: "local.walltv")
             .filter { $0.processIdentifier != me }
-        if !others.isEmpty {
+        if !others.isEmpty, !isRelaunch {
             Debug.log("another instance running, quitting")
             NSApp.terminate(nil)
             return
@@ -1015,6 +1020,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
             self.timerTick()
         }
         RunLoop.main.add(timer!, forMode: .common)
+        // 系统"缩放" / 换显示器 / 分辨率变化：立刻按比例换算配置并自我重启，重摆所有挂件
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.screenParametersChanged()
+        }
+    }
+
+    /// 当前主屏尺寸（点）
+    func currentScreenSize() -> CGSize {
+        let s = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+        return s.frame.size
+    }
+
+    func screenParametersChanged(force: Bool = false) {
+        let size = currentScreenSize()
+        if !force, abs(config.refW - Double(size.width)) < 1, abs(config.refH - Double(size.height)) < 1 { return }
+        _ = config.fit(to: size)
+        config.save()
+        Debug.log("screen fit -> \(Int(size.width))x\(Int(size.height)); relaunch")
+        relaunchSelf()
+    }
+
+    /// 原地换一个进程镜像重启自己：PID 不变，不会和单实例保护打架，窗口与播放器全部按新屏幕重建
+    func relaunchSelf() {
+        guard let exe = Bundle.main.executablePath ?? CommandLine.arguments.first else {
+            NSApp.terminate(nil)
+            return
+        }
+        let argv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 2)
+        argv[0] = strdup(exe)
+        argv[1] = nil
+        setenv("WALLTV_RELAUNCH", "1", 1)
+        execv(exe, argv)
+        // 走到这里说明 execv 失败，退回普通重启
+        Debug.log("execv failed, terminating")
+        NSApp.terminate(nil)
     }
 
     func buildWindow() {
@@ -1912,6 +1953,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         if FileManager.default.fileExists(atPath: curtainFlag), !editing, !editingMug, !editingScreen {
             try? FileManager.default.removeItem(atPath: curtainFlag)
             toggleCurtain()
+        }
+
+        if FileManager.default.fileExists(atPath: screenNudgeFlag) {
+            try? FileManager.default.removeItem(atPath: screenNudgeFlag)
+            screenParametersChanged(force: true)
         }
     }
 
