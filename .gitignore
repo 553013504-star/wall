@@ -1,0 +1,7 @@
+# 编译产物
+WallTV
+*.app/
+build/
+
+# macOS
+.DS_Store
