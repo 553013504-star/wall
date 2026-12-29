@@ -3,15 +3,54 @@ import AVFoundation
 
 // MARK: - 配置
 
+struct Channel: Codable {
+    var name: String
+    var url: String
+    var backup: String
+
+    static func cctv(_ n: Int, _ title: String) -> Channel {
+        Channel(name: "CCTV-\(n) \(title)",
+                url: "http://118.122.144.115:8888/newlive/live/hls/\(n)/live.m3u8",
+                backup: "http://120.40.39.246:352/newlive/live/hls/\(n)/live.m3u8")
+    }
+
+    /// 该服务器 hls/NN 里的 NN 就是央视频道号，1–17 逐一抓帧核对过
+    static let defaults: [Channel] = [
+        .cctv(1, "综合"), .cctv(2, "财经"), .cctv(3, "综艺"), .cctv(4, "中文国际"),
+        .cctv(5, "体育"), .cctv(6, "电影"), .cctv(7, "国防军事"), .cctv(8, "电视剧"),
+        .cctv(9, "纪录"), .cctv(10, "科教"), .cctv(11, "戏曲"), .cctv(12, "社会与法"),
+        .cctv(13, "新闻"), .cctv(14, "少儿"), .cctv(15, "音乐"), .cctv(16, "奥林匹克"),
+        .cctv(17, "农业农村")
+    ]
+    static let defaultIndex = 12        // CCTV-13 新闻
+}
+
 struct TVConfig: Codable {
-    var url: String = "http://118.122.144.115:8888/newlive/live/hls/13/live.m3u8"
-    var urls: [String] = ["http://120.40.39.246:352/newlive/live/hls/13/live.m3u8"]
     var muted: Bool = true
     var volume: Double = 0
     // 四个角：左上、右上、右下、左下（屏幕坐标，点，左上原点）
     var corners: [[Double]] = [[2184, 606], [2521, 649], [2496, 839], [2159, 795]]
+    var channels: [Channel] = Channel.defaults
+    var selected: Int = Channel.defaultIndex
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
+
+    init() {}
+
+    // 兼容旧版 config：缺字段就用默认值
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        muted = try c.decodeIfPresent(Bool.self, forKey: .muted) ?? true
+        volume = try c.decodeIfPresent(Double.self, forKey: .volume) ?? 0
+        corners = try c.decodeIfPresent([[Double]].self, forKey: .corners)
+            ?? [[2184, 606], [2521, 649], [2496, 839], [2159, 795]]
+        channels = try c.decodeIfPresent([Channel].self, forKey: .channels) ?? Channel.defaults
+        selected = try c.decodeIfPresent(Int.self, forKey: .selected) ?? Channel.defaultIndex
+        if channels.isEmpty { channels = Channel.defaults }
+        selected = min(max(selected, 0), channels.count - 1)
+    }
+
+    var current: Channel { channels[min(max(selected, 0), channels.count - 1)] }
 
     static func load() -> TVConfig {
         if let d = FileManager.default.contents(atPath: path),
@@ -31,47 +70,6 @@ struct TVConfig: Codable {
     var quad: [CGPoint] { corners.map { CGPoint(x: $0[0], y: $0[1]) } }
 }
 
-// MARK: - 透视（homography → CATransform3D）
-
-enum Homography {
-    /// 求把 src 四点映射到 dst 四点的 3x3 矩阵（h33 归一为 1）
-    static func solve(src: [CGPoint], dst: [CGPoint]) -> [Double]? {
-        guard src.count == 4, dst.count == 4 else { return nil }
-        var a = [[Double]](repeating: [Double](repeating: 0, count: 9), count: 8)
-        for i in 0..<4 {
-            let x = Double(src[i].x), y = Double(src[i].y)
-            let u = Double(dst[i].x), v = Double(dst[i].y)
-            a[2 * i] =     [x, y, 1, 0, 0, 0, -u * x, -u * y, u]
-            a[2 * i + 1] = [0, 0, 0, x, y, 1, -v * x, -v * y, v]
-        }
-        // 高斯消元
-        for col in 0..<8 {
-            var pivot = col
-            for r in col..<8 where abs(a[r][col]) > abs(a[pivot][col]) { pivot = r }
-            if abs(a[pivot][col]) < 1e-12 { return nil }
-            a.swapAt(col, pivot)
-            let p = a[col][col]
-            for c in col...8 { a[col][c] /= p }
-            for r in 0..<8 where r != col {
-                let f = a[r][col]
-                if f == 0 { continue }
-                for c in col...8 { a[r][c] -= f * a[col][c] }
-            }
-        }
-        let h = (0..<8).map { a[$0][8] }
-        return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1]
-    }
-
-    static func transform(src: [CGPoint], dst: [CGPoint]) -> CATransform3D? {
-        guard let h = solve(src: src, dst: dst) else { return nil }
-        var t = CATransform3DIdentity
-        t.m11 = CGFloat(h[0]); t.m12 = CGFloat(h[3]); t.m41 = CGFloat(h[2])
-        t.m21 = CGFloat(h[1]); t.m22 = CGFloat(h[4]); t.m42 = CGFloat(h[5])
-        t.m14 = CGFloat(h[6]); t.m24 = CGFloat(h[7]); t.m44 = CGFloat(h[8])
-        return t
-    }
-}
-
 // MARK: - 电视渲染（Core Image 透视变形）
 
 final class TVRenderer {
@@ -84,6 +82,11 @@ final class TVRenderer {
     private var sourceIndex = 0
     private var failures = 0
     private var config = TVConfig.load()
+    private var channel: Channel = TVConfig.load().current
+    var onQuadChange: (([CGPoint]) -> Void)?
+    private var banner: String?
+    private var bannerUntil = Date.distantPast
+    private var bannerCache: [String: CIImage] = [:]
     private var quad: [CGPoint] = []
     private let ctx = CIContext(options: [.useSoftwareRenderer: false])
     private let nominal = CGSize(width: 680, height: 382)   // 2x 的机身画布
@@ -98,7 +101,22 @@ final class TVRenderer {
 
     // MARK: 画面驱动
 
-    private var sources: [String] { ([config.url] + config.urls).filter { !$0.isEmpty } }
+    private var sources: [String] { [channel.url, channel.backup].filter { !$0.isEmpty } }
+
+    /// 换台：重建播放器，并在画面上短暂显示频道名
+    func play(_ ch: Channel) {
+        channel = ch
+        sourceIndex = 0
+        failures = 0
+        player?.pause()
+        player = nil
+        item = nil
+        output = nil
+        banner = ch.name
+        bannerUntil = Date().addingTimeInterval(2.5)
+        Debug.log("play \(ch.name)")
+        startPlayback()
+    }
 
     func startPlayback() {
         retryTimer?.invalidate()
@@ -138,6 +156,34 @@ final class TVRenderer {
         RunLoop.main.add(timer!, forMode: .common)
     }
 
+    // MARK: 频道名横幅
+
+    private func bannerImage(_ text: String) -> CIImage {
+        if let c = bannerCache[text] { return c }
+        let w = Int(nominal.width), h = Int(nominal.height)
+        let ns = NSImage(size: NSSize(width: w, height: h))
+        ns.lockFocus()
+        NSColor.clear.setFill()
+        NSBezierPath(rect: NSRect(x: 0, y: 0, width: w, height: h)).fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 30, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let ts = (text as NSString).size(withAttributes: attrs)
+        let pad: CGFloat = 16
+        let box = NSRect(x: 26, y: 26, width: ts.width + pad * 2, height: ts.height + pad)
+        NSColor.black.withAlphaComponent(0.66).setFill()
+        NSBezierPath(roundedRect: box, xRadius: 9, yRadius: 9).fill()
+        (text as NSString).draw(at: NSPoint(x: box.minX + pad, y: box.minY + pad / 2), withAttributes: attrs)
+        ns.unlockFocus()
+        // Retina 下 tiff 是 2 倍像素，这里统一缩回机身画布尺寸
+        let raw = CIImage(data: ns.tiffRepresentation!)!
+        let k = nominal.width / raw.extent.width
+        let ci = k == 1 ? raw : raw.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        bannerCache[text] = ci
+        return ci
+    }
+
     // MARK: 机身
 
     private func makeBody() -> CIImage {
@@ -169,42 +215,18 @@ final class TVRenderer {
         let minY = q.map { $0.y }.min()!, maxY = q.map { $0.y }.max()!
         let H = screenLayer.superlayer?.bounds.height ?? 1440
         screenLayer.frame = CGRect(x: minX, y: H - maxY, width: maxX - minX, height: maxY - minY)
+        onQuadChange?(q)
         render()
-    }
-
-    private lazy var testCard: CIImage = makeTestCard()
-
-    private func makeTestCard() -> CIImage {
-        let w = Int(nominal.width), h = Int(nominal.height)
-        let img = NSImage(size: NSSize(width: w, height: h))
-        img.lockFocus()
-        NSColor(calibratedWhite: 0.95, alpha: 1).setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: w, height: h)).fill()
-        NSColor.red.setFill()
-        NSBezierPath(rect: NSRect(x: 0, y: 0, width: 120, height: h)).fill()   // 左侧红条（应为画面左边）
-        let a: [NSAttributedString.Key: Any] = [.font: NSFont.boldSystemFont(ofSize: 46), .foregroundColor: NSColor.black]
-        ("TL" as NSString).draw(at: NSPoint(x: 6, y: CGFloat(h) - 60), withAttributes: a)
-        ("TR" as NSString).draw(at: NSPoint(x: CGFloat(w) - 120, y: CGFloat(h) - 60), withAttributes: a)
-        ("BL" as NSString).draw(at: NSPoint(x: 6, y: 8), withAttributes: a)
-        ("BR" as NSString).draw(at: NSPoint(x: CGFloat(w) - 120, y: 8), withAttributes: a)
-        img.unlockFocus()
-        return CIImage(data: img.tiffRepresentation!)!
     }
 
     private func render() {
         guard quad.count == 4, let out = output, let player else { return }
         let t = player.currentTime()
-        let useCard = FileManager.default.fileExists(atPath: "/tmp/testcard.on")
-        var video: CIImage
-        if useCard {
-            video = testCard
-        } else {
-            guard out.hasNewPixelBuffer(forItemTime: t),
-                  let buf = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) else {
-                return   // 没有新帧就沿用上一张
-            }
-            video = CIImage(cvPixelBuffer: buf)
+        guard out.hasNewPixelBuffer(forItemTime: t),
+              let buf = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) else {
+            return   // 没有新帧就沿用上一张
         }
+        let video = CIImage(cvPixelBuffer: buf)
 
         // 视频铺满机身内侧（16:9 填充）
         let inset: CGFloat = 12           // 2x 下的边框厚度
@@ -218,6 +240,10 @@ final class TVRenderer {
             .cropped(to: inner)
 
         var composed = fitted.composited(over: bodyImage)
+
+        if let b = banner, Date() < bannerUntil {
+            composed = bannerImage(b).composited(over: composed)
+        }
 
         // 透视：把机身矩形的四角映射到用户拖的四个点（坐标系为 Quartz，y 向上）
         let h = screenLayer.superlayer?.bounds.height ?? 0
@@ -344,6 +370,56 @@ final class EditView: NSView {
     }
 }
 
+enum Debug {
+    static func log(_ msg: String) {
+        let line = "\(Date()) \(msg)\n"
+        let p = ("~/Library/Application Support/WallTV/debug.log" as NSString).expandingTildeInPath
+        if let fh = FileHandle(forWritingAtPath: p) {
+            fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); try? fh.close()
+        } else {
+            try? line.write(toFile: p, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+// MARK: - 点电视换台（隐形命中窗）
+
+final class HitView: NSView {
+    var quad: [CGPoint] = []              // 屏幕坐标，左上原点
+    var onTripleClick: ((NSPoint) -> Void)?
+
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let win = window, let screen = win.screen, quad.count == 4 else { return nil }
+        let p = win.convertPoint(toScreen: point)          // 左下原点
+        let poly = quad.map { CGPoint(x: $0.x, y: screen.frame.maxY - $0.y) }
+        let ok = contains(poly, p)
+
+        return ok ? self : nil
+    }
+
+    private func contains(_ poly: [CGPoint], _ p: CGPoint) -> Bool {
+        var inside = false
+        var j = poly.count - 1
+        for i in 0..<poly.count {
+            let a = poly[i], b = poly[j]
+            if (a.y > p.y) != (b.y > p.y),
+               p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = true }
+            j = i
+        }
+        return inside
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        Debug.log("click=\(event.clickCount)")
+        guard event.clickCount == 3 else { return }
+        onTripleClick?(NSEvent.mouseLocation)
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -351,12 +427,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var renderer = TVRenderer()
     var editView: EditView!
     var config = TVConfig.load()
+    var hitWindow: NSWindow?
+    var hitView: HitView?
     private var editing = false
     private var tick = 0
     private var timer: Timer?
     let editFlag = ("~/Library/Application Support/WallTV/edit.on" as NSString).expandingTildeInPath
+    let menuFlag = ("~/Library/Application Support/WallTV/menu.on" as NSString).expandingTildeInPath
+
+    /// 节目单弹出的锚点：电视中心偏左，避免贴着屏幕右边缘
+    func menuAnchor() -> NSPoint {
+        let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+        let q = config.quad
+        let cx = q.map { $0.x }.reduce(0, +) / 4
+        let cy = q.map { $0.y }.reduce(0, +) / 4
+        return NSPoint(x: cx, y: screen.frame.maxY - cy)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Debug.log("launched v2")
         NSApp.setActivationPolicy(.accessory)
         buildWindow()
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
@@ -393,7 +482,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         window.contentView = view
         window.orderFrontRegardless()
+        renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
         renderer.apply(quad: config.quad)
+    }
+
+    /// 隐形命中窗：跟电视四角同形，只为接住点电视的鼠标事件
+    func buildHitWindow(_ quad: [CGPoint]) {
+        let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+        let minX = quad.map { $0.x }.min()!, maxX = quad.map { $0.x }.max()!
+        let minY = quad.map { $0.y }.min()!, maxY = quad.map { $0.y }.max()!
+        let frame = NSRect(x: minX, y: screen.frame.maxY - maxY,
+                           width: maxX - minX, height: maxY - minY)
+        let w = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        let base = Int(CGWindowLevelForKey(.desktopIconWindow))
+        w.level = NSWindow.Level(rawValue: base + 1)
+
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        let v = HitView(frame: NSRect(origin: .zero, size: frame.size))
+        v.quad = quad
+        v.onTripleClick = { [weak self] p in self?.showChannelMenu(at: p) }
+        w.contentView = v
+        w.orderFrontRegardless()
+        hitWindow = w
+        hitView = v
+    }
+
+    func syncHitWindow(_ quad: [CGPoint]) {
+        hitWindow?.orderOut(nil)
+        hitWindow = nil
+        hitView = nil
+        guard !editing else { return }
+        buildHitWindow(quad)
+    }
+
+    func showChannelMenu(at point: NSPoint) {
+        NSApp.activate(ignoringOtherApps: true)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.font = NSFont.systemFont(ofSize: 13)
+        for (i, ch) in config.channels.enumerated() {
+            let mi = NSMenuItem(title: ch.name, action: #selector(pickChannel(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.tag = i
+            mi.state = (i == config.selected) ? .on : .off
+            menu.addItem(mi)
+        }
+        menu.popUp(positioning: nil, at: point, in: nil)
+    }
+
+    @objc func pickChannel(_ sender: NSMenuItem) {
+        guard sender.tag >= 0, sender.tag < config.channels.count else { return }
+        config.selected = sender.tag
+        config.save()
+        renderer.play(config.channels[sender.tag])
     }
 
     func timerTick() {
@@ -401,10 +545,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard tick % 2 == 0 else { return }
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
+
+        if FileManager.default.fileExists(atPath: menuFlag), !editing {
+            try? FileManager.default.removeItem(atPath: menuFlag)
+            showChannelMenu(at: menuAnchor())
+        }
     }
 
     func startEditing() {
         editing = true
+        hitWindow?.orderOut(nil)
+        hitWindow = nil
+        hitView = nil
         editView.quad = config.quad
         renderer.apply(quad: config.quad)
         editView.isHidden = false
