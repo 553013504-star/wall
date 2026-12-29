@@ -83,6 +83,10 @@ struct TVConfig: Codable {
     var lamps: [[Double]] = [[1917, 169, 76, 42], [1780, 293, 62, 36]]
     /// 投影幕布：[中心x, 中心y, 宽度]（屏幕坐标／点／左上原点）；空＝按电视自动算
     var screen: [Double] = []
+    /// 下面所有点坐标是按多大的屏幕记下来的（点）。换显示器 / 改"缩放"后按比例换算，
+    /// 否则电视、杯子、射灯会跑到屏幕外面去
+    var refW: Double = 2560
+    var refH: Double = 1440
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -106,15 +110,39 @@ struct TVConfig: Codable {
             ?? [[1917, 169, 76, 42], [1780, 293, 62, 36]]
         screen = try c.decodeIfPresent([Double].self, forKey: .screen) ?? []
         if screen.count != 3 { screen = [] }
+        refW = try c.decodeIfPresent(Double.self, forKey: .refW) ?? 2560
+        refH = try c.decodeIfPresent(Double.self, forKey: .refH) ?? 1440
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
 
     var current: Channel { channels[min(max(selected, 0), channels.count - 1)] }
 
+    /// 屏幕分辨率（点）和配置记录的参考分辨率不一致时，按比例把全部坐标换算到当前屏幕
+    mutating func fit(to size: CGSize) -> Bool {
+        let W = Double(size.width), H = Double(size.height)
+        guard W > 100, H > 100 else { return false }
+        if abs(refW - W) < 1 && abs(refH - H) < 1 { return false }
+        let sx = W / refW, sy = H / refH, s = min(sx, sy)
+        corners = corners.map { [$0[0] * sx, $0[1] * sy] }
+        mug = [mug[0] * sx, mug[1] * sy]
+        mugSize = min(max((mugSize * s).rounded(), 40), 400)
+        lamps = lamps.map { [$0[0] * sx, $0[1] * sy, $0[2] * s, $0[3] * s] }
+        if screen.count == 3 { screen = [screen[0] * sx, screen[1] * sy, screen[2] * s] }
+        refW = W; refH = H
+        return true
+    }
+
     static func load() -> TVConfig {
         if let d = FileManager.default.contents(atPath: path),
-           let c = try? JSONDecoder().decode(TVConfig.self, from: d) { return c }
+           var c = try? JSONDecoder().decode(TVConfig.self, from: d) {
+            let scr = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main
+            if let f = scr?.frame, c.fit(to: f.size) {
+                Debug.log("config refit -> \(Int(c.refW))x\(Int(c.refH))")
+                c.save()
+            }
+            return c
+        }
         let c = TVConfig()
         c.save()
         return c
@@ -968,6 +996,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 只允许一只实例：开机自启 + 手动打开同时发生时，别叠出两套窗口
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: "local.walltv")
+            .filter { $0.processIdentifier != me }
+        if !others.isEmpty {
+            Debug.log("another instance running, quitting")
+            NSApp.terminate(nil)
+            return
+        }
         Debug.log("launched v3")
         NSApp.setActivationPolicy(.accessory)
         buildWindow()
