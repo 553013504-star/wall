@@ -73,6 +73,10 @@ struct TVConfig: Codable {
     var corners: [[Double]] = [[2184, 606], [2521, 649], [2496, 839], [2159, 795]]
     var channels: [Channel] = Channel.defaults
     var selected: Int = Channel.defaultIndex
+    /// 电视开关：由茶几上的黑色马克杯控制（点一下杯子＝开/关）
+    var power: Bool = true
+    /// 马克杯中心点（屏幕坐标，点，左上原点）
+    var mug: [Double] = [1237, 1145]
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -87,6 +91,9 @@ struct TVConfig: Codable {
             ?? [[2184, 606], [2521, 649], [2496, 839], [2159, 795]]
         channels = try c.decodeIfPresent([Channel].self, forKey: .channels) ?? Channel.defaults
         selected = try c.decodeIfPresent(Int.self, forKey: .selected) ?? Channel.defaultIndex
+        power = try c.decodeIfPresent(Bool.self, forKey: .power) ?? true
+        mug = try c.decodeIfPresent([Double].self, forKey: .mug) ?? [1237, 1145]
+        if mug.count != 2 { mug = [1237, 1145] }
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
@@ -137,13 +144,33 @@ final class TVRenderer {
     /// 连续这么久没有新画面就重建播放器（低清源起播要缓冲几秒，阈值别设太紧）
     private let stallTimeout: TimeInterval = 9
     private var lastFrameAt = Date()
+    /// 电视开关状态（关＝屏幕黑，像拔了电）
+    private var powerOn = TVConfig.load().power
+    private lazy var offImage: CIImage = makeOffScreen()
     private lazy var bodyImage: CIImage = makeBody()
 
     init() {
         screenLayer.contentsGravity = .resize
         screenLayer.masksToBounds = false
         screenLayer.contentsScale = 2
-        startPlayback()
+        if powerOn { startPlayback() } else { render() }
+    }
+
+    var isPowerOn: Bool { powerOn }
+
+    /// 开关电视：关＝暂停并画一帧黑屏；开＝重新起播
+    func setPower(_ on: Bool) {
+        guard on != powerOn else { return }
+        powerOn = on
+        if on {
+            startPlayback()
+        } else {
+            player?.pause()
+            retryTimer?.invalidate()
+            timer?.invalidate()
+            render()          // 画一帧“关机黑屏”就停住
+        }
+        Debug.log("power \(on ? "on" : "off")")
     }
 
     // MARK: 画面驱动
@@ -177,6 +204,7 @@ final class TVRenderer {
 
     func startPlayback() {
         retryTimer?.invalidate()
+        guard powerOn else { return }
         guard !sources.isEmpty, let u = URL(string: sources[min(sourceIndex, sources.count - 1)]) else { return }
         let it = AVPlayerItem(url: u)
         it.preferredMaximumResolution = maxDecode
@@ -196,7 +224,8 @@ final class TVRenderer {
         // 看门狗：不看 player.rate（有种源永远停在 unknown、rate 却报 1.0），
         // 只认“多久没拿到新像素”。静音超过 stallTimeout 就重建，第二次换备源。
         retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            guard let self, let cur = self.player, let curItem = cur.currentItem else { return }
+            guard let self, self.powerOn else { return }
+            guard let cur = self.player, let curItem = cur.currentItem else { return }
             let silent = Date().timeIntervalSince(self.lastFrameAt)
             let dead = curItem.status == .failed || silent > self.stallTimeout
             guard dead else { return }
@@ -269,8 +298,50 @@ final class TVRenderer {
         return CIImage(cgImage: c.makeImage()!)
     }
 
-    // MARK: 贴到墙面
+    /// 关机画面：黑色玻璃，带一点上方的反光和极淡的轮廓，像面板断了电
+    private func makeOffScreen() -> CIImage {
+        let w = Int(nominal.width), h = Int(nominal.height)
+        let inset: CGFloat = 12
+        let inner = CGRect(x: inset, y: inset,
+                           width: nominal.width - inset * 2, height: nominal.height - inset * 2)
+        guard let c = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: nominal))
+        }
+        c.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        // 玻璃底色：中间略亮、四角更暗
+        let colors = [NSColor(srgbRed: 0.055, green: 0.058, blue: 0.066, alpha: 1).cgColor,
+                      NSColor(srgbRed: 0.028, green: 0.030, blue: 0.036, alpha: 1).cgColor,
+                      NSColor(srgbRed: 0.012, green: 0.013, blue: 0.016, alpha: 1).cgColor] as CFArray
+        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors,
+                              locations: [0, 0.55, 1]) {
+            c.saveGState()
+            c.addPath(CGPath(roundedRect: inner, cornerWidth: 3, cornerHeight: 3, transform: nil))
+            c.clip()
+            c.drawLinearGradient(g, start: CGPoint(x: inner.midX, y: inner.maxY),
+                                 end: CGPoint(x: inner.midX, y: inner.minY), options: [])
+            // 斜向的一道弱反光
+            c.setFillColor(NSColor.white.withAlphaComponent(0.035).cgColor)
+            c.beginPath()
+            c.move(to: CGPoint(x: inner.minX, y: inner.maxY * 0.62))
+            c.addLine(to: CGPoint(x: inner.maxX, y: inner.maxY))
+            c.addLine(to: CGPoint(x: inner.maxX, y: inner.maxY))
+            c.addLine(to: CGPoint(x: inner.minX, y: inner.maxY * 0.62))
+            c.closePath()
+            c.fillPath()
+            c.restoreGState()
+        }
+        // 面板边缘一圈极细的亮边
+        c.setStrokeColor(NSColor.white.withAlphaComponent(0.09).cgColor)
+        c.setLineWidth(1.5)
+        c.addPath(CGPath(roundedRect: inner.insetBy(dx: 0.75, dy: 0.75),
+                         cornerWidth: 3, cornerHeight: 3, transform: nil))
+        c.strokePath()
+        return CIImage(cgImage: c.makeImage()!)
+    }
 
+    // MARK: 贴到墙面
     func apply(quad q: [CGPoint]) {
         guard q.count == 4 else { return }
         quad = q
@@ -283,18 +354,24 @@ final class TVRenderer {
     }
 
     private func render() {
-        guard quad.count == 4, let out = output, let player else { return }
-        // 直播流必须按主机时钟换算成 item time 取帧；
-        // 直接用 player.currentTime() 在播放列表滚动后会失配，画面就卡住不动。
-        let t = out.itemTime(forHostTime: CACurrentMediaTime())
-        guard t.isValid else { return }
-        _ = player
-        guard out.hasNewPixelBuffer(forItemTime: t),
-              let buf = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) else {
-            return   // 没有新帧就沿用上一张
+        guard quad.count == 4 else { return }
+        let video: CIImage
+        if powerOn {
+            guard let out = output, let player else { return }
+            // 直播流必须按主机时钟换算成 item time 取帧；
+            // 直接用 player.currentTime() 在播放列表滚动后会失配，画面就卡住不动。
+            let t = out.itemTime(forHostTime: CACurrentMediaTime())
+            guard t.isValid else { return }
+            _ = player
+            guard out.hasNewPixelBuffer(forItemTime: t),
+                  let buf = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) else {
+                return   // 没有新帧就沿用上一张
+            }
+            lastFrameAt = Date()          // 有画面就续命，看门狗据此判断是否卡死
+            video = CIImage(cvPixelBuffer: buf)
+        } else {
+            video = offImage             // 关机：只画一帧黑色玻璃
         }
-        lastFrameAt = Date()          // 有画面就续命，看门狗据此判断是否卡死
-        let video = CIImage(cvPixelBuffer: buf)
 
         // 视频铺满机身内侧（16:9 填充）
         let inset: CGFloat = 12           // 2x 下的边框厚度
@@ -488,6 +565,21 @@ final class HitView: NSView {
     }
 }
 
+// MARK: - 电源开关：茶几上的黑色马克杯
+
+final class MugHitView: NSView {
+    var onTap: (() -> Void)?
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func hitTest(_ point: NSPoint) -> NSView? { self }
+
+    override func mouseDown(with event: NSEvent) {
+        Debug.log("mug click")
+        onTap?()
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -498,6 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var hitWindow: NSWindow?
     var hitView: HitView?
     var statusItem: NSStatusItem?
+    var mugWindow: NSWindow?
+    var mugLayer: CALayer?
     private var editing = false
     private var globalMonitor: Any?
     private var globalTaps: [Date] = []
@@ -589,6 +683,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.orderFrontRegardless()
         renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
         renderer.apply(quad: config.quad)
+        buildMug()
+    }
+
+    // MARK: 电源开关（黑色马克杯）
+
+    /// 马克杯在屏幕上的矩形（AppKit 坐标，y 向上）
+    func mugRect() -> NSRect {
+        let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+        let side: CGFloat = 104
+        let cx = config.mug[0]
+        let cy = screen.frame.maxY - config.mug[1]
+        return NSRect(x: cx - side / 2, y: cy - side / 2, width: side, height: side)
+    }
+
+    func mugImage() -> NSImage? {
+        if let u = Bundle.main.resourceURL?.appendingPathComponent("mug.png"),
+           let i = NSImage(contentsOf: u) { return i }
+        let p = ("~/Library/Application Support/WallTV/mug.png" as NSString).expandingTildeInPath
+        return NSImage(contentsOfFile: p)
+    }
+
+    func buildMug() {
+        guard let img = mugImage() else { Debug.log("mug image missing"); return }
+        let r = mugRect()
+        let l = CALayer()
+        l.frame = r
+        l.contents = img
+        l.contentsGravity = .resizeAspect
+        l.contentsScale = 2
+        window.contentView?.layer?.addSublayer(l)
+        mugLayer = l
+
+        let w = NSWindow(contentRect: r, styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.ignoresMouseEvents = false
+        w.isMovable = false
+        w.level = NSWindow.Level(rawValue: hitLevel())
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        let v = MugHitView(frame: NSRect(origin: .zero, size: r.size))
+        v.onTap = { [weak self] in self?.togglePower() }
+        w.contentView = v
+        w.orderFrontRegardless()
+        mugWindow = w
+        Debug.log("mug window=\(r) level=\(hitLevel()) power=\(config.power ? "on" : "off")")
+    }
+
+    /// 点杯子＝按电源键
+    func togglePower() {
+        config.power.toggle()
+        config.save()
+        renderer.setPower(config.power)
+        mugWindow?.orderFrontRegardless()
+        Debug.log("mug -> power \(config.power ? "on" : "off")")
     }
 
     /// 隐形命中窗：跟电视同尺寸，只为接住点电视的鼠标事件
@@ -693,6 +842,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let re = NSMenuItem(title: "重新连接", action: #selector(reconnectFromMenu), keyEquivalent: "")
         re.target = self
         menu.addItem(re)
+        let pw = NSMenuItem(title: "电视开关（点茶几上的杯子）", action: #selector(togglePowerFromMenu), keyEquivalent: "")
+        pw.target = self
+        menu.addItem(pw)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
@@ -704,6 +856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func editFromMenu() { startEditing() }
     @objc func reconnectFromMenu() { renderer.reconnect() }
+    @objc func togglePowerFromMenu() { togglePower() }
     @objc func quitFromMenu() { NSApp.terminate(nil) }
 
     // MARK: 定时巡检
@@ -724,6 +877,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        // 马克杯的命中窗也跟着巡检，别被桌面盖住
+        if let w = mugWindow, !editing {
+            let want = hitLevel()
+            if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
+            w.orderFrontRegardless()
+        }
+
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
 
@@ -738,6 +898,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hitWindow?.orderOut(nil)
         hitWindow = nil
         hitView = nil
+        mugWindow?.orderOut(nil)
+        mugWindow = nil
         editView.quad = config.quad
         renderer.apply(quad: config.quad)
         editView.isHidden = false

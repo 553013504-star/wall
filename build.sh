@@ -4,9 +4,10 @@ cd "$(dirname "$0")"
 APP="$HOME/Applications/WallTV.app"
 swiftc -O WallTV.swift -o WallTV
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 cp WallTV "$APP/Contents/MacOS/WallTV"
+cp mug.png "$APP/Contents/Resources/mug.png"
 codesign --force --deep --sign - "$APP"
 killall WallTV 2>/dev/null || true
 sleep 0.4
