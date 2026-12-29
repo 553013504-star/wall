@@ -913,10 +913,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     private var editing = false
     private var globalMonitor: Any?
     private var globalTaps: [Date] = []
+    private var lastPowerFlip = Date.distantPast
     private var tick = 0
     private var timer: Timer?
     let editFlag = ("~/Library/Application Support/WallTV/edit.on" as NSString).expandingTildeInPath
     let menuFlag = ("~/Library/Application Support/WallTV/menu.on" as NSString).expandingTildeInPath
+    let powerFlag = ("~/Library/Application Support/WallTV/power.on" as NSString).expandingTildeInPath
 
     static func pointInQuad(_ quad: [CGPoint], _ p: CGPoint) -> Bool {
         var inside = false
@@ -937,6 +939,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
             let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
             let poly = self.config.quad.map { CGPoint(x: $0.x, y: screen.frame.maxY - $0.y) }
             let p = NSEvent.mouseLocation
+            // 杯子的兜底：命中窗没接住时，靠全局监听照样能开关电视
+            if self.mugRect().insetBy(dx: -10, dy: -10).contains(p) {
+                Debug.log("global click in mug")
+                self.togglePower()
+                return
+            }
             guard Self.pointInQuad(poly, p) else { return }
             let now = Date()
             self.globalTaps = self.globalTaps.filter { now.timeIntervalSince($0) < 1.6 }
@@ -1077,7 +1085,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         window.contentView?.layer?.addSublayer(l)
         mugLayer = l
 
-        let w = NSWindow(contentRect: r, styleMask: [.borderless], backing: .buffered, defer: false)
+        // 命中区比杯子本身略大一圈，边缘点不中也算点中
+        let hit = r.insetBy(dx: -8, dy: -8)
+        let w = NSWindow(contentRect: hit, styleMask: [.borderless], backing: .buffered, defer: false)
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = false
@@ -1085,7 +1095,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         w.isMovable = false
         w.level = NSWindow.Level(rawValue: hitLevel())
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
-        let v = MugHitView(frame: NSRect(origin: .zero, size: r.size))
+        let v = MugHitView(frame: NSRect(origin: .zero, size: hit.size))
         v.onTap = { [weak self] in self?.togglePower() }
         w.contentView = v
         w.orderFrontRegardless()
@@ -1547,6 +1557,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
     /// 点杯子＝按电源键
     func togglePower() {
+        // 命中窗和全局监听都可能是同一次点击，0.45 秒内只认一次
+        let now = Date()
+        if now.timeIntervalSince(lastPowerFlip) < 0.45 { return }
+        lastPowerFlip = now
         config.power.toggle()
         config.save()
         renderer.setPower(config.power)
@@ -1557,6 +1571,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         CATransaction.commit()
         mugWindow?.orderFrontRegardless()
         Debug.log("mug -> power \(config.power ? "on" : "off")")
+        // 幕布还放着的时候关电视，幕布一起卷回去（否则幕布上会留一张黑屏）
+        if !config.power && curtainDown {
+            Debug.log("power off -> raise curtain")
+            raiseCurtain()
+        }
     }
 
     /// 隐形命中窗：跟电视同尺寸，只为接住点电视的鼠标事件
@@ -1846,6 +1865,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         if FileManager.default.fileExists(atPath: menuFlag), !editing, !editingMug, !editingScreen {
             try? FileManager.default.removeItem(atPath: menuFlag)
             showChannelMenu(at: menuAnchor())
+        }
+
+        if FileManager.default.fileExists(atPath: powerFlag), !editing, !editingMug, !editingScreen {
+            try? FileManager.default.removeItem(atPath: powerFlag)
+            togglePower()
         }
 
         if FileManager.default.fileExists(atPath: curtainFlag), !editing, !editingMug, !editingScreen {
