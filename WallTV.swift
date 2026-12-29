@@ -8,19 +8,57 @@ struct Channel: Codable {
     var url: String
     var backup: String
 
-    static func cctv(_ n: Int, _ title: String) -> Channel {
-        Channel(name: "CCTV-\(n) \(title)",
-                url: "http://118.122.144.115:8888/newlive/live/hls/\(n)/live.m3u8",
-                backup: "http://120.40.39.246:352/newlive/live/hls/\(n)/live.m3u8")
-    }
-
-    /// 该服务器 hls/NN 里的 NN 就是央视频道号，1–17 逐一抓帧核对过
+    /// 源来自 https://cdn.jsdelivr.net/gh/Qingyxiong/live-sources@main/live.m3u
+    /// 每条都用 AVFoundation 抓帧核对过台标，确认是央视对应频道
     static let defaults: [Channel] = [
-        .cctv(1, "综合"), .cctv(2, "财经"), .cctv(3, "综艺"), .cctv(4, "中文国际"),
-        .cctv(5, "体育"), .cctv(6, "电影"), .cctv(7, "国防军事"), .cctv(8, "电视剧"),
-        .cctv(9, "纪录"), .cctv(10, "科教"), .cctv(11, "戏曲"), .cctv(12, "社会与法"),
-        .cctv(13, "新闻"), .cctv(14, "少儿"), .cctv(15, "音乐"), .cctv(16, "奥林匹克"),
-        .cctv(17, "农业农村")
+        Channel(name: "CCTV-1 综合",
+                url: "http://39.165.39.49:19901/tsfile/live/1001_1.m3u8",
+                backup: "http://39.165.150.207:19901/tsfile/live/0001_1.m3u8?key=txiptv&playlive=1&authid=0"),
+        Channel(name: "CCTV-2 财经",
+                url: "http://120.70.60.179:9901/tsfile/live/1014_1.m3u8",
+                backup: "http://39.165.39.49:85/tsfile/live/1002_1.m3u8?key=txiptv&playlive=1&authid=0"),
+        Channel(name: "CCTV-3 综艺",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0003_1.m3u8",
+                backup: "http://39.165.39.49:19901/tsfile/live/1003_1.m3u8"),
+        Channel(name: "CCTV-4 中文国际",
+                url: "http://120.198.95.220:9901/tsfile/live/1018_1.m3u8?key=txiptv&playlive=1&down=1",
+                backup: "http://221.14.142.118:9003/hls/4/index.m3u8"),
+        Channel(name: "CCTV-5 体育",
+                url: "http://223.112.114.228:50080/newlive/live/hls/180/live.m3u8",
+                backup: "http://120.76.248.139/live/bfgd/4200000246.m3u8"),
+        Channel(name: "CCTV-6 电影",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0006_1.m3u8",
+                backup: ""),
+        Channel(name: "CCTV-7 国防军事",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0007_1.m3u8",
+                backup: "http://39.165.39.49:19901/tsfile/live/1007_1.m3u8"),
+        Channel(name: "CCTV-8 电视剧",
+                url: "http://39.165.39.49:85/tsfile/live/1008_1.m3u8?key=txiptv&playlive=1&authid=0",
+                backup: ""),
+        Channel(name: "CCTV-9 纪录",
+                url: "http://39.165.39.49:85/tsfile/live/1009_1.m3u8?key=txiptv&playlive=1&authid=0",
+                backup: ""),
+        Channel(name: "CCTV-10 科教",
+                url: "http://120.198.95.220:9901/tsfile/live/1025_1.m3u8?key=txiptv&playlive=1&down=1",
+                backup: ""),
+        Channel(name: "CCTV-11 戏曲",
+                url: "http://120.198.95.220:9901/tsfile/live/1026_1.m3u8?key=txiptv&playlive=1&down=1",
+                backup: ""),
+        Channel(name: "CCTV-12 社会与法",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0012_1.m3u8",
+                backup: ""),
+        Channel(name: "CCTV-13 新闻",
+                url: "http://120.76.248.139/live/bfgd/4200000067.m3u8",
+                backup: "http://120.198.95.220:9901/tsfile/live/1028_1.m3u8?key=txiptv&playlive=1&down=1"),
+        Channel(name: "CCTV-14 少儿",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0014_1.m3u8",
+                backup: "http://39.165.39.49:85/tsfile/live/1085_1.m3u8?key=txiptv&playlive=1&authid=0"),
+        Channel(name: "CCTV-15 音乐",
+                url: "http://39.165.39.49:85/tsfile/live/1086_1.m3u8?key=txiptv&playlive=1&authid=0",
+                backup: ""),
+        Channel(name: "CCTV-17 农业农村",
+                url: "http://39.165.39.49:85/tsfile/live/1088_1.m3u8?key=txiptv&playlive=1&authid=0",
+                backup: "")
     ]
     static let defaultIndex = 12        // CCTV-13 新闻
 }
@@ -88,6 +126,7 @@ final class TVRenderer {
     private var bannerUntil = Date.distantPast
     private var bannerCache: [String: CIImage] = [:]
     private var quad: [CGPoint] = []
+    private var loggedFrame = false
     private let ctx = CIContext(options: [.useSoftwareRenderer: false])
     private let nominal = CGSize(width: 680, height: 382)   // 2x 的机身画布
     private lazy var bodyImage: CIImage = makeBody()
@@ -114,7 +153,17 @@ final class TVRenderer {
         output = nil
         banner = ch.name
         bannerUntil = Date().addingTimeInterval(2.5)
-        Debug.log("play \(ch.name)")
+        Debug.log("play \(ch.name) src=\(ch.url)")
+        startPlayback()
+    }
+
+    /// 重连当前频道（不清横幅）
+    func reconnect() {
+        player?.pause()
+        player = nil
+        item = nil
+        output = nil
+        Debug.log("reconnect \(channel.name)")
         startPlayback()
     }
 
@@ -134,14 +183,16 @@ final class TVRenderer {
         item = it
         output = out
 
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 6, repeats: true) { [weak self] _ in
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             guard let self, let cur = self.player, let curItem = cur.currentItem else { return }
             let bad = curItem.status == .failed || (cur.rate == 0 && !curItem.isPlaybackLikelyToKeepUp)
             if bad {
                 self.failures += 1
+                Debug.log("stall x\(self.failures) src=\(self.sourceIndex) err=\(String(describing: curItem.error))")
                 if self.failures >= 2, self.sources.count > 1 {
                     self.sourceIndex = (self.sourceIndex + 1) % self.sources.count
                     self.failures = 0
+                    Debug.log("failover -> src=\(self.sourceIndex) \(self.sources[self.sourceIndex])")
                 }
                 self.player?.pause()
                 self.startPlayback()
@@ -261,6 +312,10 @@ final class TVRenderer {
                           width: screenLayer.frame.width * 2, height: screenLayer.frame.height * 2)
         if let cg = ctx.createCGImage(composed, from: bbox) {
             screenLayer.contents = cg
+            if !loggedFrame {
+                loggedFrame = true
+                Debug.log("first frame \(cg.width)x\(cg.height) layer=\(screenLayer.frame)")
+            }
         }
     }
 }
@@ -363,7 +418,10 @@ final class EditView: NSView {
         }
     }
 
-    override func mouseUp(with event: NSEvent) { dragIndex = nil; moveStart = nil }
+    override func mouseUp(with event: NSEvent) {
+        dragIndex = nil
+        moveStart = nil
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 53 || event.keyCode == 76 { onDone?() }
@@ -387,25 +445,55 @@ enum Debug {
 final class HitView: NSView {
     var quad: [CGPoint] = []              // 屏幕坐标，左上原点
     var onTripleClick: ((NSPoint) -> Void)?
+    private var taps: [Date] = []         // 自己数三击，不依赖 clickCount
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let win = window, let screen = win.screen, quad.count == 4 else { return nil }
-        let p = win.convertPoint(toScreen: point)          // 左下原点
-        let poly = quad.map { CGPoint(x: $0.x, y: screen.frame.maxY - $0.y) }
-        let ok = contains(poly, p)
+    /// 整窗可点：不再用多边形判定。窗口本身就跟电视同尺寸，
+    /// 少这点判定比"点击被 hitTest 吞掉"划算得多。
+    override func hitTest(_ point: NSPoint) -> NSView? { self }
 
-        return ok ? self : nil
+    override func mouseDown(with event: NSEvent) {
+        let sp = window?.convertPoint(toScreen: event.locationInWindow) ?? .zero
+        Debug.log("click n=\(event.clickCount) screen=(\(Int(sp.x)),\(Int(sp.y)))")
+
+        // 三击判定：1.6s 内连点三下即算，clickCount 只作参考
+        let now = Date()
+        taps = taps.filter { now.timeIntervalSince($0) < 1.6 }
+        taps.append(now)
+        if event.clickCount >= 3 || taps.count >= 3 {
+            taps.removeAll()
+            Debug.log("triple -> menu")
+            onTripleClick?(NSEvent.mouseLocation)
+        }
     }
+}
 
-    private func contains(_ poly: [CGPoint], _ p: CGPoint) -> Bool {
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    var window: NSWindow!
+    var renderer = TVRenderer()
+    var editView: EditView!
+    var config = TVConfig.load()
+    var hitWindow: NSWindow?
+    var hitView: HitView?
+    var statusItem: NSStatusItem?
+    private var editing = false
+    private var globalMonitor: Any?
+    private var globalTaps: [Date] = []
+    private var tick = 0
+    private var timer: Timer?
+    let editFlag = ("~/Library/Application Support/WallTV/edit.on" as NSString).expandingTildeInPath
+    let menuFlag = ("~/Library/Application Support/WallTV/menu.on" as NSString).expandingTildeInPath
+
+    static func pointInQuad(_ quad: [CGPoint], _ p: CGPoint) -> Bool {
         var inside = false
-        var j = poly.count - 1
-        for i in 0..<poly.count {
-            let a = poly[i], b = poly[j]
+        var j = quad.count - 1
+        for i in 0..<quad.count {
+            let a = quad[i], b = quad[j]
             if (a.y > p.y) != (b.y > p.y),
                p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = true }
             j = i
@@ -413,27 +501,25 @@ final class HitView: NSView {
         return inside
     }
 
-    override func mouseDown(with event: NSEvent) {
-        Debug.log("click=\(event.clickCount)")
-        guard event.clickCount == 3 else { return }
-        onTripleClick?(NSEvent.mouseLocation)
+    /// 兜底：即使命中窗收不到点击，也能靠全局鼠标监听发现"在电视上连点三下"
+    func installGlobalClickWatcher() {
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
+            guard let self, !self.editing else { return }
+            let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+            let poly = self.config.quad.map { CGPoint(x: $0.x, y: screen.frame.maxY - $0.y) }
+            let p = NSEvent.mouseLocation
+            guard Self.pointInQuad(poly, p) else { return }
+            let now = Date()
+            self.globalTaps = self.globalTaps.filter { now.timeIntervalSince($0) < 1.6 }
+            self.globalTaps.append(now)
+            Debug.log("global click in tv n=\(self.globalTaps.count)")
+            if self.globalTaps.count >= 3 {
+                self.globalTaps.removeAll()
+                self.showChannelMenu(at: p)
+            }
+        }
+        Debug.log("global monitor=\(globalMonitor != nil)")
     }
-}
-
-// MARK: - App
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    var window: NSWindow!
-    var renderer = TVRenderer()
-    var editView: EditView!
-    var config = TVConfig.load()
-    var hitWindow: NSWindow?
-    var hitView: HitView?
-    private var editing = false
-    private var tick = 0
-    private var timer: Timer?
-    let editFlag = ("~/Library/Application Support/WallTV/edit.on" as NSString).expandingTildeInPath
-    let menuFlag = ("~/Library/Application Support/WallTV/menu.on" as NSString).expandingTildeInPath
 
     /// 节目单弹出的锚点：电视中心偏左，避免贴着屏幕右边缘
     func menuAnchor() -> NSPoint {
@@ -445,9 +531,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Debug.log("launched v2")
+        Debug.log("launched v3")
         NSApp.setActivationPolicy(.accessory)
         buildWindow()
+        buildStatusItem()
+        installGlobalClickWatcher()
         timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.timerTick()
@@ -486,7 +574,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         renderer.apply(quad: config.quad)
     }
 
-    /// 隐形命中窗：跟电视四角同形，只为接住点电视的鼠标事件
+    /// 隐形命中窗：跟电视同尺寸，只为接住点电视的鼠标事件
     func buildHitWindow(_ quad: [CGPoint]) {
         let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
         let minX = quad.map { $0.x }.min()!, maxX = quad.map { $0.x }.max()!
@@ -497,8 +585,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.hasShadow = false
-        let base = Int(CGWindowLevelForKey(.desktopIconWindow))
-        w.level = NSWindow.Level(rawValue: base + 1)
+        w.ignoresMouseEvents = false
+        w.isMovable = false
+        w.level = NSWindow.Level(rawValue: hitLevel())
 
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
         let v = HitView(frame: NSRect(origin: .zero, size: frame.size))
@@ -508,6 +597,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.orderFrontRegardless()
         hitWindow = w
         hitView = v
+        Debug.log("hit window level=\(hitLevel()) frame=\(frame)")
+    }
+
+    /// 桌面在前台时把命中窗抬到 0，保证点击一定能落到它身上；
+    /// 其它 App 在前台时留在壁纸层上方，避免挡住正常窗口。
+    private func frontIsDesktop() -> Bool {
+        let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        return id == "com.apple.finder" || id == Bundle.main.bundleIdentifier
+    }
+
+    private func hitLevel() -> Int {
+        let base = Int(CGWindowLevelForKey(.desktopIconWindow))
+        return frontIsDesktop() ? 0 : base + 3
     }
 
     func syncHitWindow(_ quad: [CGPoint]) {
@@ -518,11 +620,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildHitWindow(quad)
     }
 
-    func showChannelMenu(at point: NSPoint) {
-        NSApp.activate(ignoringOtherApps: true)
+    // MARK: 节目单
+
+    func channelMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.font = NSFont.systemFont(ofSize: 13)
+        menu.delegate = self
         for (i, ch) in config.channels.enumerated() {
             let mi = NSMenuItem(title: ch.name, action: #selector(pickChannel(_:)), keyEquivalent: "")
             mi.target = self
@@ -530,7 +634,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             mi.state = (i == config.selected) ? .on : .off
             menu.addItem(mi)
         }
-        menu.popUp(positioning: nil, at: point, in: nil)
+        return menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        for mi in menu.items where mi.tag >= 0 {
+            mi.state = (mi.tag == config.selected) ? .on : .off
+        }
+    }
+
+    func showChannelMenu(at point: NSPoint) {
+        NSApp.activate(ignoringOtherApps: true)
+        channelMenu().popUp(positioning: nil, at: point, in: nil)
     }
 
     @objc func pickChannel(_ sender: NSMenuItem) {
@@ -538,11 +653,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.selected = sender.tag
         config.save()
         renderer.play(config.channels[sender.tag])
+        // 切台后把命中窗再顶一次，免得被桌面盖回去
+        hitWindow?.orderFrontRegardless()
     }
+
+    // MARK: 菜单栏图标（点击换台的保底入口）
+
+    func buildStatusItem() {
+        let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = it.button {
+            btn.image = NSImage(systemSymbolName: "tv", accessibilityDescription: "壁挂电视")
+            btn.toolTip = "壁挂电视"
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let tv = NSMenuItem(title: "节目单", action: nil, keyEquivalent: "")
+        tv.submenu = channelMenu()
+        menu.addItem(tv)
+        let edit = NSMenuItem(title: "调整位置…", action: #selector(editFromMenu), keyEquivalent: "")
+        edit.target = self
+        menu.addItem(edit)
+        let re = NSMenuItem(title: "重新连接", action: #selector(reconnectFromMenu), keyEquivalent: "")
+        re.target = self
+        menu.addItem(re)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "退出", action: #selector(quitFromMenu), keyEquivalent: "")
+        quit.target = self
+        menu.addItem(quit)
+        it.menu = menu
+        statusItem = it
+        Debug.log("status item ok")
+    }
+
+    @objc func editFromMenu() { startEditing() }
+    @objc func reconnectFromMenu() { renderer.reconnect() }
+    @objc func quitFromMenu() { NSApp.terminate(nil) }
+
+    // MARK: 定时巡检
 
     func timerTick() {
         tick += 1
         guard tick % 2 == 0 else { return }
+
+        // 让命中窗一直待在自己该在的层级、别被桌面盖住
+        if let w = hitWindow, !editing {
+            let want = hitLevel()
+            if Int(w.level.rawValue) != want {
+                w.level = NSWindow.Level(rawValue: want)
+                w.orderFrontRegardless()
+                Debug.log("hit level -> \(want)")
+            } else if want != 0 {
+                w.orderFrontRegardless()
+            }
+        }
+
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
 
