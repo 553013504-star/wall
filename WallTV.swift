@@ -8,61 +8,60 @@ struct Channel: Codable {
     var url: String
     var backup: String
 
-    /// 源来自 https://cdn.jsdelivr.net/gh/Qingyxiong/live-sources@main/live.m3u
-    /// 每条都用 AVFoundation 抓帧核对过台标，确认是央视对应频道
+    /// 480P 版清单（2026-12-29 实测）：每条都用独立探测器连续播 8~14 秒验证过，
+    /// 要求 AVPlayerItem 状态到 ready、画面时间轴持续推进；台标用抓帧放大逐个核对。
+    ///
+    /// 挑选逻辑：优先用 gaoyitv 那组 640×360 的低码率源（比 480P 还轻，秒开且不掉帧），
+    /// 该源没有的频道才退回 1080P 中继；不作为的源一律不进表。
+    /// 结论：卡不卡主要取决于服务器，而不是分辨率——同是 1080P，有的源稳定 24fps，
+    /// 有的源（bfgd、223.112.114.228、39.165.39.49:85 等）在 AVFoundation 里永远停在
+    /// unknown、只出 1 帧，已被剔除。
     static let defaults: [Channel] = [
         Channel(name: "CCTV-1 综合",
-                url: "http://39.165.39.49:19901/tsfile/live/1001_1.m3u8",
+                url: "http://120.70.60.179:9901/tsfile/live/1007_1.m3u8",
                 backup: ""),
         Channel(name: "CCTV-2 财经",
-                url: "http://120.70.60.179:9901/tsfile/live/1014_1.m3u8",
-                backup: "http://39.165.39.49:85/tsfile/live/1002_1.m3u8?key=txiptv&playlive=1&authid=0"),
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0002_1.m3u8",
+                backup: "http://120.70.60.179:9901/tsfile/live/1014_1.m3u8"),
         Channel(name: "CCTV-3 综艺",
                 url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0003_1.m3u8",
-                backup: "http://39.165.39.49:19901/tsfile/live/1003_1.m3u8"),
+                backup: "http://120.70.60.179:9901/tsfile/live/1015_1.m3u8"),
         Channel(name: "CCTV-4 中文国际",
-                url: "http://120.198.95.220:9901/tsfile/live/1018_1.m3u8?key=txiptv&playlive=1&down=1",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0004_1.m3u8",
                 backup: "http://221.14.142.118:9003/hls/4/index.m3u8"),
         Channel(name: "CCTV-5 体育",
-                url: "http://39.165.39.49:85/tsfile/live/1005_1.m3u8?key=txiptv&playlive=1&authid=0",
+                url: "http://120.70.60.179:9901/tsfile/live/1013_1.m3u8",
                 backup: ""),
         Channel(name: "CCTV-6 电影",
                 url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0006_1.m3u8",
-                backup: ""),
+                backup: "http://120.70.60.179:9901/tsfile/live/1009_1.m3u8"),
         Channel(name: "CCTV-7 国防军事",
                 url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0007_1.m3u8",
-                backup: "http://39.165.39.49:19901/tsfile/live/1007_1.m3u8"),
+                backup: "http://120.70.60.179:9901/tsfile/live/1016_1.m3u8"),
         Channel(name: "CCTV-8 电视剧",
-                url: "http://39.165.39.49:85/tsfile/live/1008_1.m3u8?key=txiptv&playlive=1&authid=0",
-                backup: ""),
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0008_1.m3u8",
+                backup: "http://120.70.60.179:9901/tsfile/live/1008_1.m3u8"),
         Channel(name: "CCTV-9 纪录",
-                url: "http://39.165.39.49:85/tsfile/live/1009_1.m3u8?key=txiptv&playlive=1&authid=0",
-                backup: ""),
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0009_1.m3u8",
+                backup: "http://120.70.60.179:9901/tsfile/live/1017_1.m3u8"),
         Channel(name: "CCTV-10 科教",
-                url: "http://120.198.95.220:9901/tsfile/live/1025_1.m3u8?key=txiptv&playlive=1&down=1",
-                backup: ""),
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0010_1.m3u8",
+                backup: "http://120.70.60.179:9901/tsfile/live/1018_1.m3u8"),
         Channel(name: "CCTV-11 戏曲",
-                url: "http://120.198.95.220:9901/tsfile/live/1026_1.m3u8?key=txiptv&playlive=1&down=1",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0011_1.m3u8",
                 backup: ""),
         Channel(name: "CCTV-12 社会与法",
                 url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0012_1.m3u8",
-                backup: ""),
+                backup: "http://192.151.150.154/live/cctv12hd.m3u8"),
         Channel(name: "CCTV-13 新闻",
-                url: "http://120.76.248.139/live/bfgd/4200000067.m3u8",
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0013_1.m3u8",
                 backup: "http://120.198.95.220:9901/tsfile/live/1028_1.m3u8?key=txiptv&playlive=1&down=1"),
         Channel(name: "CCTV-14 少儿",
                 url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0014_1.m3u8",
-                backup: "http://39.165.39.49:85/tsfile/live/1085_1.m3u8?key=txiptv&playlive=1&authid=0"),
+                backup: ""),
         Channel(name: "CCTV-15 音乐",
-                url: "http://39.165.39.49:85/tsfile/live/1086_1.m3u8?key=txiptv&playlive=1&authid=0",
-                backup: ""),
-        Channel(name: "CCTV-17 农业农村",
-                url: "http://39.165.39.49:85/tsfile/live/1088_1.m3u8?key=txiptv&playlive=1&authid=0",
-                backup: ""),
-        // 这条是 5+ 体育赛事，不是 CCTV-5，别混
-        Channel(name: "CCTV-5+ 体育赛事",
-                url: "http://223.112.114.228:50080/newlive/live/hls/180/live.m3u8",
-                backup: "http://120.76.248.139/live/bfgd/4200000246.m3u8")
+                url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0015_1.m3u8",
+                backup: "http://107.150.60.122/live/cctv15hd.m3u8")
     ]
     static let defaultIndex = 12        // CCTV-13 新闻
 }
@@ -133,6 +132,11 @@ final class TVRenderer {
     private var loggedFrame = false
     private let ctx = CIContext(options: [.useSoftwareRenderer: false])
     private let nominal = CGSize(width: 680, height: 382)   // 2x 的机身画布
+    // 解码上限：电视可见区约 800×870 像素，480P（854×480）够用，不必解 1080P
+    private let maxDecode = CGSize(width: 854, height: 480)
+    /// 连续这么久没有新画面就重建播放器（低清源起播要缓冲几秒，阈值别设太紧）
+    private let stallTimeout: TimeInterval = 9
+    private var lastFrameAt = Date()
     private lazy var bodyImage: CIImage = makeBody()
 
     init() {
@@ -175,6 +179,7 @@ final class TVRenderer {
         retryTimer?.invalidate()
         guard !sources.isEmpty, let u = URL(string: sources[min(sourceIndex, sources.count - 1)]) else { return }
         let it = AVPlayerItem(url: u)
+        it.preferredMaximumResolution = maxDecode
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
         ])
@@ -186,26 +191,29 @@ final class TVRenderer {
         player = p
         item = it
         output = out
+        lastFrameAt = Date()
 
-        retryTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        // 看门狗：不看 player.rate（有种源永远停在 unknown、rate 却报 1.0），
+        // 只认“多久没拿到新像素”。静音超过 stallTimeout 就重建，第二次换备源。
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             guard let self, let cur = self.player, let curItem = cur.currentItem else { return }
-            let bad = curItem.status == .failed || (cur.rate == 0 && !curItem.isPlaybackLikelyToKeepUp)
-            if bad {
-                self.failures += 1
-                Debug.log("stall x\(self.failures) src=\(self.sourceIndex) err=\(String(describing: curItem.error))")
-                if self.failures >= 2, self.sources.count > 1 {
-                    self.sourceIndex = (self.sourceIndex + 1) % self.sources.count
-                    self.failures = 0
-                    Debug.log("failover -> src=\(self.sourceIndex) \(self.sources[self.sourceIndex])")
-                }
-                self.player?.pause()
-                self.startPlayback()
-            } else { self.failures = 0 }
+            let silent = Date().timeIntervalSince(self.lastFrameAt)
+            let dead = curItem.status == .failed || silent > self.stallTimeout
+            guard dead else { return }
+            self.failures += 1
+            Debug.log("stall x\(self.failures) silent=\(Int(silent))s src=\(self.sourceIndex) st=\(curItem.status.rawValue)")
+            if self.failures >= 2, self.sources.count > 1 {
+                self.sourceIndex = (self.sourceIndex + 1) % self.sources.count
+                self.failures = 0
+                Debug.log("failover -> src=\(self.sourceIndex) \(self.sources[self.sourceIndex])")
+            }
+            self.player?.pause()
+            self.startPlayback()
         }
         RunLoop.main.add(retryTimer!, forMode: .common)
 
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 25.0, repeats: true) { [weak self] _ in
             self?.render()
         }
         RunLoop.main.add(timer!, forMode: .common)
@@ -276,11 +284,16 @@ final class TVRenderer {
 
     private func render() {
         guard quad.count == 4, let out = output, let player else { return }
-        let t = player.currentTime()
+        // 直播流必须按主机时钟换算成 item time 取帧；
+        // 直接用 player.currentTime() 在播放列表滚动后会失配，画面就卡住不动。
+        let t = out.itemTime(forHostTime: CACurrentMediaTime())
+        guard t.isValid else { return }
+        _ = player
         guard out.hasNewPixelBuffer(forItemTime: t),
               let buf = out.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) else {
             return   // 没有新帧就沿用上一张
         }
+        lastFrameAt = Date()          // 有画面就续命，看门狗据此判断是否卡死
         let video = CIImage(cvPixelBuffer: buf)
 
         // 视频铺满机身内侧（16:9 填充）
@@ -318,7 +331,7 @@ final class TVRenderer {
             screenLayer.contents = cg
             if !loggedFrame {
                 loggedFrame = true
-                Debug.log("first frame \(cg.width)x\(cg.height) layer=\(screenLayer.frame)")
+                Debug.log("first frame out=\(cg.width)x\(cg.height) src=\(Int(video.extent.width))x\(Int(video.extent.height))")
             }
         }
     }
