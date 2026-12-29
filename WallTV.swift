@@ -76,7 +76,7 @@ struct TVConfig: Codable {
     /// 电视开关：由茶几上的黑色马克杯控制（点一下杯子＝开/关）
     var power: Bool = true
     /// 马克杯中心点（屏幕坐标，点，左上原点）
-    var mug: [Double] = [1237, 1145]
+    var mug: [Double] = [1231, 1126]
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -92,8 +92,8 @@ struct TVConfig: Codable {
         channels = try c.decodeIfPresent([Channel].self, forKey: .channels) ?? Channel.defaults
         selected = try c.decodeIfPresent(Int.self, forKey: .selected) ?? Channel.defaultIndex
         power = try c.decodeIfPresent(Bool.self, forKey: .power) ?? true
-        mug = try c.decodeIfPresent([Double].self, forKey: .mug) ?? [1237, 1145]
-        if mug.count != 2 { mug = [1237, 1145] }
+        mug = try c.decodeIfPresent([Double].self, forKey: .mug) ?? [1231, 1126]
+        if mug.count != 2 { mug = [1231, 1126] }
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
@@ -697,15 +697,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return NSRect(x: cx - side / 2, y: cy - side / 2, width: side, height: side)
     }
 
-    func mugImage() -> NSImage? {
-        if let u = Bundle.main.resourceURL?.appendingPathComponent("mug.png"),
+    /// 开机＝黑杯，关机＝白杯（两种状态的轮廓逐像素一致，切换时不会跳）
+    func mugImage(powerOn: Bool) -> NSImage? {
+        let name = powerOn ? "mug.png" : "mug-white.png"
+        if let u = Bundle.main.resourceURL?.appendingPathComponent(name),
            let i = NSImage(contentsOf: u) { return i }
-        let p = ("~/Library/Application Support/WallTV/mug.png" as NSString).expandingTildeInPath
+        let p = ("~/Library/Application Support/WallTV/" as NSString)
+            .appendingPathComponent(name)
         return NSImage(contentsOfFile: p)
     }
 
     func buildMug() {
-        guard let img = mugImage() else { Debug.log("mug image missing"); return }
+        guard let img = mugImage(powerOn: config.power) else { Debug.log("mug image missing"); return }
         let r = mugRect()
         let l = CALayer()
         l.frame = r
@@ -736,6 +739,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         config.power.toggle()
         config.save()
         renderer.setPower(config.power)
+        // 黑杯＝开机，白杯＝关机；关掉隐式动画，避免切换时闪一下
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mugLayer?.contents = mugImage(powerOn: config.power)
+        CATransaction.commit()
         mugWindow?.orderFrontRegardless()
         Debug.log("mug -> power \(config.power ? "on" : "off")")
     }

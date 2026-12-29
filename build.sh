@@ -8,6 +8,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 cp WallTV "$APP/Contents/MacOS/WallTV"
 cp mug.png "$APP/Contents/Resources/mug.png"
+cp mug-white.png "$APP/Contents/Resources/mug-white.png"
 codesign --force --deep --sign - "$APP"
 killall WallTV 2>/dev/null || true
 sleep 0.4
