@@ -79,6 +79,8 @@ struct TVConfig: Codable {
     var mug: [Double] = [1231, 1126]
     /// 马克杯边长（点）；素材是正方形，改这个就是整只杯子等比缩放
     var mugSize: Double = 104
+    /// 天花板两只射灯的黄光位置：每项 [中心x, 中心y, 亮斑宽, 亮斑高]
+    var lamps: [[Double]] = [[1917, 169, 76, 42], [1780, 293, 62, 36]]
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -98,6 +100,8 @@ struct TVConfig: Codable {
         if mug.count != 2 { mug = [1231, 1126] }
         mugSize = try c.decodeIfPresent(Double.self, forKey: .mugSize) ?? 104
         mugSize = min(max(mugSize, 40), 400)
+        lamps = try c.decodeIfPresent([[Double]].self, forKey: .lamps)
+            ?? [[1917, 169, 76, 42], [1780, 293, 62, 36]]
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
@@ -691,6 +695,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var mugLayer: CALayer?
     var mugEditView: MugEditView!
     private var editingMug = false
+    var lampOn: [CALayer] = []
+    var lampOff: [CALayer] = []
+    var lampWindows: [NSWindow] = []
     let mugEditFlag = ("~/Library/Application Support/WallTV/mugedit.on" as NSString).expandingTildeInPath
     private var editing = false
     private var globalMonitor: Any?
@@ -798,6 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
         renderer.apply(quad: config.quad)
         buildMug()
+        buildLamps()
     }
 
     // MARK: 电源开关（黑色马克杯）
@@ -848,13 +856,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Debug.log("mug window=\(r) level=\(hitLevel()) power=\(config.power ? "on" : "off")")
     }
 
-    /// 声音开关（菜单栏兜底入口；原来的天花板音响已移除）
+    // MARK: 天花板射灯＝声音开关（亮灯有声 / 灯灭无声）
+
+    /// 一只灯的贴图矩形：中心(逻辑点) + 贴图宽高(点)
+    func lampRect(_ l: [Double]) -> NSRect {
+        let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+        let w = CGFloat(l[2]), h = CGFloat(l[3])
+        return NSRect(x: l[0] - w / 2, y: screen.frame.maxY - l[1] - h / 2, width: w, height: h)
+    }
+
+    /// 贴图直接取自壁纸原像素：亮灯＝截取原灯，熄灯＝从上方干净天花板借一块补上
+    func lampImage(_ i: Int, on: Bool) -> NSImage? {
+        let name = "lamp\(i)-\(on ? "on" : "off").png"
+        if let u = Bundle.main.resourceURL?.appendingPathComponent(name),
+           let img = NSImage(contentsOf: u) { return img }
+        let p = ("~/Library/Application Support/WallTV/" as NSString).appendingPathComponent(name)
+        return NSImage(contentsOfFile: p)
+    }
+
+    func buildLamps() {
+        for w in lampWindows { w.orderOut(nil) }
+        lampWindows.removeAll()
+        lampOn.removeAll()
+        lampOff.removeAll()
+        for (i, l) in config.lamps.enumerated() where l.count == 4 {
+            guard let onImg = lampImage(i, on: true), let offImg = lampImage(i, on: false) else {
+                Debug.log("lamp \(i) image missing"); continue
+            }
+            let r = lampRect(l)
+            let off = CALayer()
+            off.frame = r
+            off.contents = offImg
+            off.contentsGravity = .resize
+            off.contentsScale = 2
+            window.contentView?.layer?.addSublayer(off)
+            lampOff.append(off)
+
+            let on = CALayer()
+            on.frame = CGRect(origin: .zero, size: r.size)   // 相对父图层，不是屏幕坐标
+            on.contents = onImg
+            on.contentsGravity = .resize
+            on.contentsScale = 2
+            on.isHidden = config.muted
+            off.addSublayer(on)
+            lampOn.append(on)
+
+            // 点击区：贴图的中间部分，够点又不挡别处
+            let hit = NSRect(x: r.midX - r.width * 0.35, y: r.midY - r.height * 0.35,
+                             width: r.width * 0.70, height: r.height * 0.70)
+            let w = NSWindow(contentRect: hit, styleMask: [.borderless], backing: .buffered, defer: false)
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.hasShadow = false
+            w.ignoresMouseEvents = false
+            w.isMovable = false
+            w.level = NSWindow.Level(rawValue: hitLevel())
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+            let v = MugHitView(frame: NSRect(origin: .zero, size: hit.size))
+            v.onTap = { [weak self] in self?.toggleSound() }
+            w.contentView = v
+            w.orderFrontRegardless()
+            lampWindows.append(w)
+            Debug.log("lamp \(i) rect=\(r) hit=\(hit) muted=\(config.muted)")
+        }
+    }
+
+    /// 亮灯＝有声，灯灭＝无声
     func toggleSound() {
         config.muted.toggle()
         if !config.muted && config.volume < 0.05 { config.volume = 0.8 }
         config.save()
         renderer.applyAudio(muted: config.muted, volume: config.volume)
-        Debug.log("sound -> \(config.muted ? "静音" : "出声")")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for l in lampOn { l.isHidden = config.muted }
+        CATransaction.commit()
+        for w in lampWindows { w.orderFrontRegardless() }
+        Debug.log("sound -> \(config.muted ? "灯灭/无声" : "亮灯/有声")")
     }
 
     /// 点杯子＝按电源键
@@ -1002,6 +1080,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func startMugEditing() {
         guard !editing else { return }
         editingMug = true
+        for w in lampWindows { w.orderOut(nil) }
         hitWindow?.orderOut(nil)
         hitWindow = nil
         hitView = nil
@@ -1039,6 +1118,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func timerTick() {
         tick += 1
         guard tick % 2 == 0 else { return }
+
+        // 两只灯的点击窗也要跟着抬层
+        if !editing, !editingMug {
+            let want = hitLevel()
+            for w in lampWindows {
+                if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
+                w.orderFrontRegardless()
+            }
+        }
 
         // 让命中窗一直待在自己该在的层级、别被桌面盖住
         if let w = hitWindow, !editing, !editingMug {
@@ -1080,6 +1168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hitView = nil
         mugWindow?.orderOut(nil)
         mugWindow = nil
+        for w in lampWindows { w.orderOut(nil) }
         mugEditView?.isHidden = true
         editingMug = false
         editView.quad = config.quad
