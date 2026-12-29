@@ -13,7 +13,7 @@ struct Channel: Codable {
     static let defaults: [Channel] = [
         Channel(name: "CCTV-1 综合",
                 url: "http://39.165.39.49:19901/tsfile/live/1001_1.m3u8",
-                backup: "http://39.165.150.207:19901/tsfile/live/0001_1.m3u8?key=txiptv&playlive=1&authid=0"),
+                backup: ""),
         Channel(name: "CCTV-2 财经",
                 url: "http://120.70.60.179:9901/tsfile/live/1014_1.m3u8",
                 backup: "http://39.165.39.49:85/tsfile/live/1002_1.m3u8?key=txiptv&playlive=1&authid=0"),
@@ -24,8 +24,8 @@ struct Channel: Codable {
                 url: "http://120.198.95.220:9901/tsfile/live/1018_1.m3u8?key=txiptv&playlive=1&down=1",
                 backup: "http://221.14.142.118:9003/hls/4/index.m3u8"),
         Channel(name: "CCTV-5 体育",
-                url: "http://223.112.114.228:50080/newlive/live/hls/180/live.m3u8",
-                backup: "http://120.76.248.139/live/bfgd/4200000246.m3u8"),
+                url: "http://39.165.39.49:85/tsfile/live/1005_1.m3u8?key=txiptv&playlive=1&authid=0",
+                backup: ""),
         Channel(name: "CCTV-6 电影",
                 url: "http://gaoyitv.6600.org:9901/tsfile/live/faacts/0006_1.m3u8",
                 backup: ""),
@@ -58,7 +58,11 @@ struct Channel: Codable {
                 backup: ""),
         Channel(name: "CCTV-17 农业农村",
                 url: "http://39.165.39.49:85/tsfile/live/1088_1.m3u8?key=txiptv&playlive=1&authid=0",
-                backup: "")
+                backup: ""),
+        // 这条是 5+ 体育赛事，不是 CCTV-5，别混
+        Channel(name: "CCTV-5+ 体育赛事",
+                url: "http://223.112.114.228:50080/newlive/live/hls/180/live.m3u8",
+                backup: "http://120.76.248.139/live/bfgd/4200000246.m3u8")
     ]
     static let defaultIndex = 12        // CCTV-13 新闻
 }
