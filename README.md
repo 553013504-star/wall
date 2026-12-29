@@ -76,11 +76,32 @@
 - 调整入口：双击 `~/Applications/摆位电视.command`（或 `touch "~/Library/Application Support/WallTV/edit.on"`）
 - 幕布入口：双击 `~/Applications/摆放幕布.command`（或 `touch "~/Library/Application Support/WallTV/screenedit.on"`）
 
+
+## 位置调整（菜单栏右键 →「位置调整」）
+
+四样东西都能在菜单里进编辑模式，改完回车 / Esc 保存退出（鼠标双击空白处也行）：
+
+| 菜单项 | 能改什么 |
+| --- | --- |
+| 电视（拖四角调透视）… | 拖四角改墙面透视，拖画面中间整体挪 |
+| 茶杯（拖动 / 拖四角缩放）… | 茶几上那只马克杯的位置与大小 |
+| 射灯（两只一起拖动 / 缩放）… | 天花板两只射灯各自的位置与亮斑大小（宽高比保持原样，两只可分别拖） |
+| 幕布（拖动 / 拖四角缩放）… | 投影幕的位置与宽度，画面固定 16:9 |
+
+不方便用鼠标/键盘时，也可以用标记文件代替：
+
+```bash
+touch "~/Library/Application Support/WallTV/lampedit.on"   # 进入射灯调整
+touch "~/Library/Application Support/WallTV/lampdone.on"   # 保存退出
+```
+
+（电视、茶杯、幕布同样有 `edit.on` / `mugedit.on` / `screenedit.on`，也都有对应的 .command 双击脚本。）
+
 ## 换台
 三种方式，任选其一：
 
 1. **在电视画面上连点三下**（1.6 秒内三下），弹出节目单，点选频道即可切换；
-2. **菜单栏右侧的电视小图标** → 节目单 / 调整位置… / 重新连接 / 退出；
+2. **菜单栏右侧的电视小图标**：左键＝幕布放下 / 收起（快捷操作），右键（或 ⌥ 点）＝完整菜单（节目单 / 位置调整 / 重新连接 / 电视开关 / 声音开关 / 幕布 / 退出）；
 3. 双击 `~/Applications/换台.command`（不方便点鼠标时用）。
 
 > 电视上的双击不再管幕布（改成双击卷轴盒了），所以三击一落手就弹节目单，没有等待。

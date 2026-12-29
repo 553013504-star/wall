@@ -898,6 +898,12 @@ enum CurtainArt {
 
 // MARK: - App
 
+/// 无边框窗口默认不接受键盘焦点；编辑模式要靠它接住回车 / Esc，所以放开这一条
+final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnimationDelegate {
     var window: NSWindow!
     var renderer = TVRenderer()
@@ -906,6 +912,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     var hitWindow: NSWindow?
     var hitView: HitView?
     var statusItem: NSStatusItem?
+    var statusMenu: NSMenu?
+    private var statusPoppingUp = false
     var mugWindow: NSWindow?
     var mugLayer: CALayer?
     var mugEditView: MugEditView!
@@ -915,6 +923,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     var lampWindows: [NSWindow] = []
     let mugEditFlag = ("~/Library/Application Support/WallTV/mugedit.on" as NSString).expandingTildeInPath
     let screenEditFlag = ("~/Library/Application Support/WallTV/screenedit.on" as NSString).expandingTildeInPath
+    let lampEditFlag = ("~/Library/Application Support/WallTV/lampedit.on" as NSString).expandingTildeInPath
+    /// 键盘不方便时，用标记文件结束射灯调整（保存）
+    let lampDoneFlag = ("~/Library/Application Support/WallTV/lampdone.on" as NSString).expandingTildeInPath
     // 幕布（双击电视放下 / 再双击收起）
     var curtainContainer: CALayer?
     var curtainMask: CALayer?
@@ -933,6 +944,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     // 幕布摆位（拖动移位 / 拖四角缩放）
     var screenEditView: MugEditView!
     private var editingScreen = false
+    /// 射灯编辑框（每只灯一个）
+    var lampEditViews: [MugEditView] = []
+    private var editingLamps = false
     private let genieCtx = CIContext(options: [.useSoftwareRenderer: false])
     /// 幕布降下 / 收起各用多久（秒）
     let dropDuration: CFTimeInterval = 2.2
@@ -1062,7 +1076,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
         let f = screen.frame
 
-        window = NSWindow(contentRect: f, styleMask: [.borderless], backing: .buffered, defer: false)
+        window = KeyableWindow(contentRect: f, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -1111,6 +1125,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         }
         screenEditView.onDone = { [weak self] in self?.endScreenEditing(save: true) }
         view.addSubview(screenEditView)
+
+        // 射灯编辑框：每只灯一个，拖动移位、拖四角等比缩放（宽高比沿用原来那块亮斑）
+        lampEditViews = []
+        for (i, l) in config.lamps.enumerated() where l.count == 4 {
+            let v = MugEditView(frame: NSRect(origin: .zero, size: f.size))
+            v.label = "拖射灯挪位置 · 拖四角缩放"
+            v.aspect = CGFloat(l[3] / max(l[2], 1))
+            v.sideRange = 16...400
+            v.center = CGPoint(x: l[0], y: l[1])
+            v.side = CGFloat(l[2])
+            v.isHidden = true
+            v.onChange = { [weak self] c, w in
+                guard let self, i < self.config.lamps.count, self.config.lamps[i].count == 4 else { return }
+                let ratio = self.config.lamps[i][3] / max(self.config.lamps[i][2], 1)
+                self.config.lamps[i] = [Double(c.x), Double(c.y), Double(w), Double(w) * ratio]
+                self.applyLampFrames()
+            }
+            v.onDone = { [weak self] in self?.endLampEditing(save: true) }
+            view.addSubview(v)
+            lampEditViews.append(v)
+        }
 
 
         window.contentView = view
@@ -1188,6 +1223,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
         let w = CGFloat(l[2]), h = CGFloat(l[3])
         return NSRect(x: l[0] - w / 2, y: screen.frame.maxY - l[1] - h / 2, width: w, height: h)
+    }
+
+    /// 拖射灯时实时跟手：只挪图层，不重建窗口
+    func applyLampFrames() {
+        for (i, l) in config.lamps.enumerated() where l.count == 4 {
+            guard i < lampOff.count, i < lampOn.count else { continue }
+            let r = lampRect(l)
+            lampOff[i].frame = r
+            lampOn[i].frame = CGRect(origin: .zero, size: r.size)
+            if i < lampWindows.count {
+                lampWindows[i].setFrame(NSRect(x: r.midX - r.width * 0.35, y: r.midY - r.height * 0.35,
+                                               width: r.width * 0.70, height: r.height * 0.70), display: false)
+            }
+        }
     }
 
     /// 贴图直接取自壁纸原像素：亮灯＝截取原灯，熄灯＝从上方干净天花板借一块补上
@@ -1745,41 +1794,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let it = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = it.button {
             btn.image = NSImage(systemSymbolName: "tv", accessibilityDescription: "壁挂电视")
-            btn.toolTip = "壁挂电视"
+            btn.toolTip = "壁挂电视：左键＝幕布放下/收起，右键＝菜单"
+            // 左键当快捷按钮用，右键才弹菜单（menu 平时置空，右键时临时挂上）
+            btn.target = self
+            btn.action = #selector(statusItemClicked(_:))
+            btn.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         let menu = NSMenu()
         menu.autoenablesItems = false
         let tv = NSMenuItem(title: "节目单", action: nil, keyEquivalent: "")
         tv.submenu = channelMenu()
         menu.addItem(tv)
-        let edit = NSMenuItem(title: "调整位置…", action: #selector(editFromMenu), keyEquivalent: "")
-        edit.target = self
-        menu.addItem(edit)
+
+        // 位置调整：电视 / 茶杯 / 射灯 / 幕布 都能从菜单里进编辑模式
+        let pos = NSMenuItem(title: "位置调整", action: nil, keyEquivalent: "")
+        let pm = NSMenu()
+        pm.autoenablesItems = false
+        func posItem(_ title: String, _ sel: Selector) {
+            let mi = NSMenuItem(title: title, action: sel, keyEquivalent: "")
+            mi.target = self
+            pm.addItem(mi)
+        }
+        posItem("电视（拖四角调透视）…", #selector(editFromMenu))
+        posItem("茶杯（拖动 / 拖四角缩放）…", #selector(editMugFromMenu))
+        posItem("射灯（两只一起拖动 / 缩放）…", #selector(editLampsFromMenu))
+        posItem("幕布（拖动 / 拖四角缩放）…", #selector(editScreenFromMenu))
+        pos.submenu = pm
+        menu.addItem(pos)
+
         let re = NSMenuItem(title: "重新连接", action: #selector(reconnectFromMenu), keyEquivalent: "")
         re.target = self
         menu.addItem(re)
         let pw = NSMenuItem(title: "电视开关（点茶几上的杯子）", action: #selector(togglePowerFromMenu), keyEquivalent: "")
         pw.target = self
         menu.addItem(pw)
-        let mg = NSMenuItem(title: "调整杯子…", action: #selector(editMugFromMenu), keyEquivalent: "")
-        mg.target = self
-        menu.addItem(mg)
         let sk = NSMenuItem(title: "声音开关", action: #selector(toggleSoundFromMenu), keyEquivalent: "")
         sk.target = self
         menu.addItem(sk)
         let cu = NSMenuItem(title: "幕布放下 / 收起（双击卷轴盒）", action: #selector(toggleCurtainFromMenu), keyEquivalent: "")
         cu.target = self
         menu.addItem(cu)
-        let se = NSMenuItem(title: "调整幕布位置与大小…", action: #selector(editScreenFromMenu), keyEquivalent: "")
-        se.target = self
-        menu.addItem(se)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
-        it.menu = menu
+        statusMenu = menu
+        it.menu = nil          // 平时不挂菜单，左键才是快捷动作
         statusItem = it
         Debug.log("status item ok")
+    }
+
+    /// 状态栏那颗 "tv" 图标：左键＝幕布放下/收起（快捷操作），右键或 ⌥ 点＝完整菜单
+    @objc func statusItemClicked(_ sender: NSStatusBarButton) {
+        if statusPoppingUp { return }
+        let e = NSApp.currentEvent
+        let wantsMenu = (e?.type == .rightMouseUp) || (e?.modifierFlags.contains(.option) ?? false)
+        if wantsMenu, let m = statusMenu {
+            statusPoppingUp = true
+            statusItem?.menu = m
+            sender.performClick(nil)
+            statusItem?.menu = nil
+            statusPoppingUp = false
+        } else if curtainAnimating {
+            Debug.log("status quick click ignored: curtain animating")
+        } else {
+            Debug.log("status quick click -> curtain")
+            toggleCurtain()
+        }
     }
 
     @objc func editFromMenu() { startEditing() }
@@ -1788,6 +1869,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     @objc func editMugFromMenu() { startMugEditing() }
     @objc func toggleSoundFromMenu() { toggleSound() }
     @objc func toggleCurtainFromMenu() { toggleCurtain() }
+
+    // MARK: 射灯调整
+
+    @objc func editLampsFromMenu() {
+        window.level = .floating
+        window.orderFrontRegardless()
+        startLampEditing()
+    }
+
+    func startLampEditing() {
+        guard !editing, !editingMug, !editingScreen, !editingLamps, !curtainAnimating else { return }
+        guard !lampEditViews.isEmpty else { return }
+        editingLamps = true
+        for w in lampWindows { w.orderOut(nil) }
+        hitWindow?.orderOut(nil); hitWindow = nil; hitView = nil
+        mugWindow?.orderOut(nil); mugWindow = nil
+        curtainWindow?.orderOut(nil); curtainWindow = nil
+        caseWindow?.orderOut(nil); caseWindow = nil
+        // 编辑框按当前灯位摆好
+        for (i, v) in lampEditViews.enumerated() where i < config.lamps.count {
+            let l = config.lamps[i]
+            guard l.count == 4 else { continue }
+            v.aspect = CGFloat(l[3] / max(l[2], 1))
+            v.center = CGPoint(x: l[0], y: l[1])
+            v.side = CGFloat(l[2])
+            v.isHidden = false
+        }
+        window.level = .floating
+        window.ignoresMouseEvents = false
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(lampEditViews[0])
+        NSApp.activate(ignoringOtherApps: true)
+        Debug.log("lamp edit start \(config.lamps)")
+    }
+
+    func endLampEditing(save: Bool) {
+        editingLamps = false
+        if save {
+            config.save()
+            Debug.log("lamp edit save \(config.lamps)")
+        }
+        window?.orderOut(nil)
+        window = nil
+        editView = nil
+        mugEditView = nil
+        screenEditView = nil
+        lampEditViews = []
+        mugLayer = nil
+        lampOn = []
+        lampOff = []
+        buildWindow()
+    }
 
     // MARK: 杯子调整
 
@@ -1886,7 +2019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         guard tick % 2 == 0 else { return }
 
         // 两只灯的点击窗也要跟着抬层
-        if !editing, !editingMug, !editingScreen {
+        if !editing, !editingMug, !editingScreen, !editingLamps {
             let want = hitLevel()
             for w in lampWindows {
                 if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
@@ -1895,7 +2028,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         }
 
         // 让命中窗一直待在自己该在的层级、别被桌面盖住（幕布放下时让位给幕布）
-        if let w = hitWindow, !editing, !editingMug, !curtainDown, !curtainAnimating {
+        if let w = hitWindow, !editing, !editingMug, !editingLamps, !curtainDown, !curtainAnimating {
             let want = hitLevel()
             if Int(w.level.rawValue) != want {
                 w.level = NSWindow.Level(rawValue: want)
@@ -1907,21 +2040,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         }
 
         // 幕布的命中窗（双击收起）
-        if let w = curtainWindow, !editing, !editingMug {
+        if let w = curtainWindow, !editing, !editingMug, !editingLamps {
             let want = hitLevel()
             if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
             w.orderFrontRegardless()
         }
 
         // 马克杯的命中窗也跟着巡检，别被桌面盖住
-        if let w = caseWindow, !editing, !editingMug, !editingScreen {
+        if let w = caseWindow, !editing, !editingMug, !editingScreen, !editingLamps {
             let want = hitLevel()
             if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
             w.orderFrontRegardless()
             if curtainDown { curtainWindow?.orderFrontRegardless() }
         }
 
-        if let w = mugWindow, !editing, !editingMug, !editingScreen {
+        if let w = mugWindow, !editing, !editingMug, !editingScreen, !editingLamps {
             let want = hitLevel()
             if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
             w.orderFrontRegardless()
@@ -1930,27 +2063,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
 
-        if FileManager.default.fileExists(atPath: screenEditFlag), !editing, !editingMug, !editingScreen {
+        if FileManager.default.fileExists(atPath: screenEditFlag), !editing, !editingMug, !editingScreen, !editingLamps {
             try? FileManager.default.removeItem(atPath: screenEditFlag)
             startScreenEditing()
         }
 
-        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug, !editingScreen {
+        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug, !editingScreen, !editingLamps {
             try? FileManager.default.removeItem(atPath: mugEditFlag)
             startMugEditing()
         }
 
-        if FileManager.default.fileExists(atPath: menuFlag), !editing, !editingMug, !editingScreen {
+        if FileManager.default.fileExists(atPath: lampEditFlag), !editing, !editingMug, !editingScreen, !editingLamps {
+            try? FileManager.default.removeItem(atPath: lampEditFlag)
+            startLampEditing()
+        }
+
+        if FileManager.default.fileExists(atPath: lampDoneFlag) {
+            try? FileManager.default.removeItem(atPath: lampDoneFlag)
+            if editingLamps { endLampEditing(save: true) }
+        }
+
+        if FileManager.default.fileExists(atPath: menuFlag), !editing, !editingMug, !editingScreen, !editingLamps {
             try? FileManager.default.removeItem(atPath: menuFlag)
             showChannelMenu(at: menuAnchor())
         }
 
-        if FileManager.default.fileExists(atPath: powerFlag), !editing, !editingMug, !editingScreen {
+        if FileManager.default.fileExists(atPath: powerFlag), !editing, !editingMug, !editingScreen, !editingLamps {
             try? FileManager.default.removeItem(atPath: powerFlag)
             togglePower()
         }
 
-        if FileManager.default.fileExists(atPath: curtainFlag), !editing, !editingMug, !editingScreen {
+        if FileManager.default.fileExists(atPath: curtainFlag), !editing, !editingMug, !editingScreen, !editingLamps {
             try? FileManager.default.removeItem(atPath: curtainFlag)
             toggleCurtain()
         }
