@@ -9,6 +9,7 @@ cp Info.plist "$APP/Contents/Info.plist"
 cp WallTV "$APP/Contents/MacOS/WallTV"
 cp mug.png "$APP/Contents/Resources/mug.png"
 cp mug-white.png "$APP/Contents/Resources/mug-white.png"
+cp speaker.png "$APP/Contents/Resources/speaker.png"
 codesign --force --deep --sign - "$APP"
 killall WallTV 2>/dev/null || true
 sleep 0.4

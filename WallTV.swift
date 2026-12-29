@@ -79,6 +79,10 @@ struct TVConfig: Codable {
     var mug: [Double] = [1231, 1126]
     /// 马克杯边长（点）；素材是正方形，改这个就是整只杯子等比缩放
     var mugSize: Double = 104
+    /// 吸顶音响的中心点（屏幕坐标，点，左上原点）
+    var spk: [Double] = [1400, 150]
+    /// 吸顶音响的可见直径（点）
+    var spkSize: Double = 96
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -98,6 +102,10 @@ struct TVConfig: Codable {
         if mug.count != 2 { mug = [1231, 1126] }
         mugSize = try c.decodeIfPresent(Double.self, forKey: .mugSize) ?? 104
         mugSize = min(max(mugSize, 40), 400)
+        spk = try c.decodeIfPresent([Double].self, forKey: .spk) ?? [1400, 150]
+        if spk.count != 2 { spk = [1400, 150] }
+        spkSize = try c.decodeIfPresent(Double.self, forKey: .spkSize) ?? 96
+        spkSize = min(max(spkSize, 40), 400)
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
@@ -197,6 +205,15 @@ final class TVRenderer {
     }
 
     /// 重连当前频道（不清横幅）
+    /// 音响（声音）开关：直接作用在当前 player 上，不用重连
+    func applyAudio(muted: Bool, volume: Double) {
+        config.muted = muted
+        config.volume = volume
+        player?.isMuted = muted
+        player?.volume = Float(volume)
+        Debug.log("audio muted=\(muted) vol=\(String(format: "%.2f", volume))")
+    }
+
     func reconnect() {
         player?.pause()
         player = nil
@@ -531,6 +548,9 @@ final class EditView: NSView {
 final class MugEditView: NSView {
     var center: CGPoint = .zero { didSet { needsDisplay = true } }
     var side: CGFloat = 104 { didSet { needsDisplay = true } }
+    /// 高/宽比；天花板透视里的吸顶件是椭圆的，杯子保持 1
+    var aspect: CGFloat = 1 { didSet { needsDisplay = true } }
+    var label = "拖杯子挪位置 · 拖四角缩放"
     var onChange: ((CGPoint, CGFloat) -> Void)?
     var onDone: (() -> Void)?
     private var draggingCorner = false
@@ -543,7 +563,8 @@ final class MugEditView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private var rect: CGRect {
-        CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+        let h = side * aspect
+        return CGRect(x: center.x - side / 2, y: center.y - h / 2, width: side, height: h)
     }
     private func cornerPoints() -> [CGPoint] {
         let r = rect
@@ -566,7 +587,7 @@ final class MugEditView: NSView {
             dot.lineWidth = 2.2; dot.stroke()
         }
 
-        let hint = "拖杯子挪位置 · 拖四角缩放 · 回车确认（\(Int(side))pt）"
+        let hint = "\(label) · 回车确认（\(Int(side))pt）"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .medium),
             .foregroundColor: NSColor.white
@@ -591,7 +612,7 @@ final class MugEditView: NSView {
         let p = convert(event.locationInWindow, from: nil)
         if draggingCorner {
             // 中心不动，按到中心的距离等比缩放
-            let d = max(abs(p.x - center.x), abs(p.y - center.y)) * 2
+            let d = max(abs(p.x - center.x), abs(p.y - center.y) / max(aspect, 0.2)) * 2
             side = min(max(d, 40), 400)
             onChange?(center, side)
         } else if moving {
@@ -679,6 +700,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var mugEditView: MugEditView!
     private var editingMug = false
     let mugEditFlag = ("~/Library/Application Support/WallTV/mugedit.on" as NSString).expandingTildeInPath
+    var spkWindow: NSWindow?
+    var spkLayer: CALayer?
+    var ledLayer: CALayer?
+    var spkEditView: MugEditView!
+    let spkAspect: CGFloat = 0.52          // 天花板仰视视角：圆形件压成椭圆
+    private var editingSpk = false
+    let spkEditFlag = ("~/Library/Application Support/WallTV/spkedit.on" as NSString).expandingTildeInPath
     private var editing = false
     private var globalMonitor: Any?
     private var globalTaps: [Date] = []
@@ -779,11 +807,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         mugEditView.onDone = { [weak self] in self?.endMugEditing(save: true) }
         view.addSubview(mugEditView)
 
+        spkEditView = MugEditView(frame: NSRect(origin: .zero, size: f.size))
+        spkEditView.aspect = spkAspect
+        spkEditView.label = "拖音响挪位置 · 拖四角缩放"
+        spkEditView.center = CGPoint(x: config.spk[0], y: config.spk[1])
+        spkEditView.side = CGFloat(config.spkSize)
+        spkEditView.isHidden = true
+        spkEditView.onChange = { [weak self] c, sz in
+            guard let self else { return }
+            self.config.spk = [Double(c.x), Double(c.y)]
+            self.config.spkSize = Double(sz)
+            self.spkLayer?.frame = self.spkRect()
+            self.updateLED()
+        }
+        spkEditView.onDone = { [weak self] in self?.endSpkEditing(save: true) }
+        view.addSubview(spkEditView)
+
         window.contentView = view
         window.orderFrontRegardless()
         renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
         renderer.apply(quad: config.quad)
         buildMug()
+        buildSpeaker()
     }
 
     // MARK: 电源开关（黑色马克杯）
@@ -832,6 +877,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         w.orderFrontRegardless()
         mugWindow = w
         Debug.log("mug window=\(r) level=\(hitLevel()) power=\(config.power ? "on" : "off")")
+    }
+
+    // MARK: 吸顶音响（声音开关）
+
+    func spkRect() -> NSRect {
+        let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
+        let w = CGFloat(config.spkSize)
+        let h = w * spkAspect
+        let cx = config.spk[0]
+        let cy = screen.frame.maxY - config.spk[1]
+        return NSRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+    }
+
+    func speakerImage() -> NSImage? {
+        if let u = Bundle.main.resourceURL?.appendingPathComponent("speaker.png"),
+           let i = NSImage(contentsOf: u) { return i }
+        let p = ("~/Library/Application Support/WallTV/" as NSString).appendingPathComponent("speaker.png")
+        return NSImage(contentsOfFile: p)
+    }
+
+    func buildSpeaker() {
+        guard speakerImage() != nil else { Debug.log("speaker image missing"); return }
+        let r = spkRect()
+        let l = CALayer()
+        l.frame = r
+        l.contents = speakerImage()
+        l.contentsGravity = .resize          // 纵向拉伸成椭圆，等于天花板透视
+        l.contentsScale = 2
+        l.masksToBounds = false
+        window.contentView?.layer?.addSublayer(l)
+        spkLayer = l
+
+        // 静音指示灯：小圆点，贴在网罩右下
+        let led = CALayer()
+        led.frame = ledFrame(r.size)
+        led.backgroundColor = NSColor(srgbRed: 1, green: 0.18, blue: 0.14, alpha: 1).cgColor
+        led.cornerRadius = led.frame.width / 2
+        led.shadowColor = NSColor(srgbRed: 1, green: 0.2, blue: 0.15, alpha: 1).cgColor
+        led.shadowOpacity = 0.85
+        led.shadowRadius = led.frame.width * 1.4
+        led.shadowOffset = .zero
+        led.isHidden = !config.muted
+        l.addSublayer(led)
+        ledLayer = led
+
+        let w = NSWindow(contentRect: r.insetBy(dx: -2, dy: -2), styleMask: [.borderless],
+                         backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.ignoresMouseEvents = false
+        w.isMovable = false
+        w.level = NSWindow.Level(rawValue: hitLevel())
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        let v = MugHitView(frame: NSRect(origin: .zero, size: r.insetBy(dx: -2, dy: -2).size))
+        v.onTap = { [weak self] in self?.toggleSound() }
+        w.contentView = v
+        w.orderFrontRegardless()
+        spkWindow = w
+        Debug.log("speaker window=\(r) muted=\(config.muted) level=\(hitLevel())")
+    }
+
+    func ledFrame(_ sz: CGSize) -> CGRect {
+        let d = max(5, sz.width * 0.09)
+        return CGRect(x: sz.width * 0.755 - d / 2, y: sz.height * 0.255 - d / 2, width: d, height: d)
+    }
+
+    /// 声音关掉＝亮红灯；有声音＝不亮
+    func updateLED() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ledLayer?.frame = ledFrame(spkRect().size)
+        ledLayer?.cornerRadius = (ledLayer?.frame.width ?? 4) / 2
+        ledLayer?.isHidden = !config.muted
+        CATransaction.commit()
+    }
+
+    func toggleSound() {
+        config.muted.toggle()
+        if !config.muted && config.volume < 0.05 { config.volume = 0.8 }
+        config.save()
+        renderer.applyAudio(muted: config.muted, volume: config.volume)
+        updateLED()
+        spkWindow?.orderFrontRegardless()
+        Debug.log("speaker -> \(config.muted ? "静音(红灯)" : "出声")")
     }
 
     /// 点杯子＝按电源键
@@ -956,6 +1086,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mg = NSMenuItem(title: "调整杯子…", action: #selector(editMugFromMenu), keyEquivalent: "")
         mg.target = self
         menu.addItem(mg)
+        let sk = NSMenuItem(title: "声音开关（点天花板上的音响）", action: #selector(toggleSoundFromMenu), keyEquivalent: "")
+        sk.target = self
+        menu.addItem(sk)
+        let se = NSMenuItem(title: "调整音响…", action: #selector(editSpkFromMenu), keyEquivalent: "")
+        se.target = self
+        menu.addItem(se)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
@@ -969,6 +1105,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func reconnectFromMenu() { renderer.reconnect() }
     @objc func togglePowerFromMenu() { togglePower() }
     @objc func editMugFromMenu() { startMugEditing() }
+    @objc func toggleSoundFromMenu() { toggleSound() }
+    @objc func editSpkFromMenu() { startSpkEditing() }
 
     // MARK: 杯子调整
 
@@ -980,6 +1118,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hitView = nil
         mugWindow?.orderOut(nil)
         mugWindow = nil
+        spkWindow?.orderOut(nil); spkWindow = nil
+        spkEditView?.isHidden = true
         mugEditView.center = CGPoint(x: config.mug[0], y: config.mug[1])
         mugEditView.side = CGFloat(config.mugSize)
         mugEditView.isHidden = false
@@ -1003,8 +1143,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editView = nil
         mugEditView = nil
         mugLayer = nil
+        spkLayer = nil
+        ledLayer = nil
         buildWindow()
     }
+    // MARK: 音响调整
+
+    func startSpkEditing() {
+        guard !editing else { return }
+        editingSpk = true
+        hitWindow?.orderOut(nil); hitWindow = nil; hitView = nil
+        mugWindow?.orderOut(nil); mugWindow = nil
+        spkWindow?.orderOut(nil); spkWindow = nil
+        spkEditView.aspect = spkAspect
+        spkEditView.center = CGPoint(x: config.spk[0], y: config.spk[1])
+        spkEditView.side = CGFloat(config.spkSize)
+        spkEditView.isHidden = false
+        window.level = .floating
+        window.ignoresMouseEvents = false
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(spkEditView)
+        NSApp.activate(ignoringOtherApps: true)
+        Debug.log("spk edit start center=\(config.spk) side=\(config.spkSize)")
+    }
+
+    func endSpkEditing(save: Bool) {
+        editingSpk = false
+        try? FileManager.default.removeItem(atPath: spkEditFlag)
+        if save {
+            config.save()
+            Debug.log("spk edit save center=\(config.spk) side=\(config.spkSize)")
+        }
+        window?.orderOut(nil)
+        window = nil
+        editView = nil
+        mugEditView = nil
+        spkEditView = nil
+        mugLayer = nil
+        spkLayer = nil
+        ledLayer = nil
+        buildWindow()
+    }
+
     @objc func quitFromMenu() { NSApp.terminate(nil) }
 
     // MARK: 定时巡检
@@ -1014,7 +1194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard tick % 2 == 0 else { return }
 
         // 让命中窗一直待在自己该在的层级、别被桌面盖住
-        if let w = hitWindow, !editing, !editingMug {
+        if let w = hitWindow, !editing, !editingMug, !editingSpk {
             let want = hitLevel()
             if Int(w.level.rawValue) != want {
                 w.level = NSWindow.Level(rawValue: want)
@@ -1026,7 +1206,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // 马克杯的命中窗也跟着巡检，别被桌面盖住
-        if let w = mugWindow, !editing, !editingMug {
+        if let w = mugWindow, !editing, !editingMug, !editingSpk {
+            let want = hitLevel()
+            if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
+            w.orderFrontRegardless()
+        }
+
+        // 音响的命中窗同样巡检
+        if let w = spkWindow, !editing, !editingMug, !editingSpk {
             let want = hitLevel()
             if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
             w.orderFrontRegardless()
@@ -1035,12 +1222,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
 
-        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug {
+        if FileManager.default.fileExists(atPath: spkEditFlag), !editing, !editingMug, !editingSpk {
+            try? FileManager.default.removeItem(atPath: spkEditFlag)
+            startSpkEditing()
+        }
+
+        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug, !editingSpk {
             try? FileManager.default.removeItem(atPath: mugEditFlag)
             startMugEditing()
         }
 
-        if FileManager.default.fileExists(atPath: menuFlag), !editing {
+        if FileManager.default.fileExists(atPath: menuFlag), !editing, !editingMug, !editingSpk {
             try? FileManager.default.removeItem(atPath: menuFlag)
             showChannelMenu(at: menuAnchor())
         }
@@ -1053,8 +1245,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hitView = nil
         mugWindow?.orderOut(nil)
         mugWindow = nil
+        spkWindow?.orderOut(nil)
+        spkWindow = nil
         mugEditView?.isHidden = true
+        spkEditView?.isHidden = true
         editingMug = false
+        editingSpk = false
         editView.quad = config.quad
         renderer.apply(quad: config.quad)
         editView.isHidden = false
