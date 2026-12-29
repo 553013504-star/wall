@@ -77,6 +77,8 @@ struct TVConfig: Codable {
     var power: Bool = true
     /// 马克杯中心点（屏幕坐标，点，左上原点）
     var mug: [Double] = [1231, 1126]
+    /// 马克杯边长（点）；素材是正方形，改这个就是整只杯子等比缩放
+    var mugSize: Double = 104
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -94,6 +96,8 @@ struct TVConfig: Codable {
         power = try c.decodeIfPresent(Bool.self, forKey: .power) ?? true
         mug = try c.decodeIfPresent([Double].self, forKey: .mug) ?? [1231, 1126]
         if mug.count != 2 { mug = [1231, 1126] }
+        mugSize = try c.decodeIfPresent(Double.self, forKey: .mugSize) ?? 104
+        mugSize = min(max(mugSize, 40), 400)
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
@@ -461,7 +465,7 @@ final class EditView: NSView {
             .foregroundColor: NSColor.white
         ]
         let ts = (hint as NSString).size(withAttributes: attrs)
-        let pill = NSRect(x: (bounds.width - ts.width - 26) / 2, y: bounds.height - ts.height - 34,
+        let pill = NSRect(x: (bounds.width - ts.width - 26) / 2, y: 34,
                           width: ts.width + 26, height: ts.height + 11)
         NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.92).setFill()
         NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
@@ -515,6 +519,86 @@ final class EditView: NSView {
     override func mouseUp(with event: NSEvent) {
         dragIndex = nil
         moveStart = nil
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 53 || event.keyCode == 76 { onDone?() }
+    }
+}
+
+// MARK: - 杯子调整视图（拖动移位 / 拖角缩放）
+
+final class MugEditView: NSView {
+    var center: CGPoint = .zero { didSet { needsDisplay = true } }
+    var side: CGFloat = 104 { didSet { needsDisplay = true } }
+    var onChange: ((CGPoint, CGFloat) -> Void)?
+    var onDone: (() -> Void)?
+    private var draggingCorner = false
+    private var moving = false
+    private var lastPoint: CGPoint = .zero
+    private let hitRadius: CGFloat = 22
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private var rect: CGRect {
+        CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
+    }
+    private func cornerPoints() -> [CGPoint] {
+        let r = rect
+        return [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.maxX, y: r.minY),
+                CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)]
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = rect
+        let path = NSBezierPath(rect: r)
+        NSColor(srgbRed: 0.35, green: 0.75, blue: 1, alpha: 0.95).setStroke()
+        path.lineWidth = 1.4
+        path.setLineDash([6, 4], count: 2, phase: 0)
+        path.stroke()
+
+        for c in cornerPoints() {
+            let dot = NSBezierPath(ovalIn: CGRect(x: c.x - 7, y: c.y - 7, width: 14, height: 14).insetBy(dx: 2.5, dy: 2.5))
+            NSColor.white.setFill(); dot.fill()
+            NSColor(srgbRed: 0.18, green: 0.55, blue: 1, alpha: 1).setStroke()
+            dot.lineWidth = 2.2; dot.stroke()
+        }
+
+        let hint = "拖杯子挪位置 · 拖四角缩放 · 回车确认（\(Int(side))pt）"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white
+        ]
+        let ts = (hint as NSString).size(withAttributes: attrs)
+        let pill = NSRect(x: (bounds.width - ts.width - 26) / 2, y: 34,
+                          width: ts.width + 26, height: ts.height + 11)
+        NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.92).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
+        (hint as NSString).draw(at: NSPoint(x: pill.minX + 13, y: pill.minY + 5.5), withAttributes: attrs)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        lastPoint = p
+        draggingCorner = cornerPoints().contains { hypot($0.x - p.x, $0.y - p.y) < hitRadius }
+        moving = !draggingCorner && rect.insetBy(dx: -2, dy: -2).contains(p)
+        if !draggingCorner && !moving && event.clickCount == 2 { onDone?() }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if draggingCorner {
+            // 中心不动，按到中心的距离等比缩放
+            let d = max(abs(p.x - center.x), abs(p.y - center.y)) * 2
+            side = min(max(d, 40), 400)
+            onChange?(center, side)
+        } else if moving {
+            center = CGPoint(x: center.x + (p.x - lastPoint.x), y: center.y + (p.y - lastPoint.y))
+            lastPoint = p
+            onChange?(center, side)
+        }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -592,6 +676,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
     var mugWindow: NSWindow?
     var mugLayer: CALayer?
+    var mugEditView: MugEditView!
+    private var editingMug = false
+    let mugEditFlag = ("~/Library/Application Support/WallTV/mugedit.on" as NSString).expandingTildeInPath
     private var editing = false
     private var globalMonitor: Any?
     private var globalTaps: [Date] = []
@@ -679,6 +766,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         editView.onDone = { [weak self] in self?.endEditing(save: true) }
         view.addSubview(editView)
 
+        mugEditView = MugEditView(frame: NSRect(origin: .zero, size: f.size))
+        mugEditView.center = CGPoint(x: config.mug[0], y: config.mug[1])
+        mugEditView.side = CGFloat(config.mugSize)
+        mugEditView.isHidden = true
+        mugEditView.onChange = { [weak self] c, sz in
+            guard let self else { return }
+            self.config.mug = [Double(c.x), Double(c.y)]
+            self.config.mugSize = Double(sz)
+            self.mugLayer?.frame = self.mugRect()
+        }
+        mugEditView.onDone = { [weak self] in self?.endMugEditing(save: true) }
+        view.addSubview(mugEditView)
+
         window.contentView = view
         window.orderFrontRegardless()
         renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
@@ -691,7 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 马克杯在屏幕上的矩形（AppKit 坐标，y 向上）
     func mugRect() -> NSRect {
         let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
-        let side: CGFloat = 104
+        let side = CGFloat(config.mugSize)
         let cx = config.mug[0]
         let cy = screen.frame.maxY - config.mug[1]
         return NSRect(x: cx - side / 2, y: cy - side / 2, width: side, height: side)
@@ -853,6 +953,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let pw = NSMenuItem(title: "电视开关（点茶几上的杯子）", action: #selector(togglePowerFromMenu), keyEquivalent: "")
         pw.target = self
         menu.addItem(pw)
+        let mg = NSMenuItem(title: "调整杯子…", action: #selector(editMugFromMenu), keyEquivalent: "")
+        mg.target = self
+        menu.addItem(mg)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
@@ -865,6 +968,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func editFromMenu() { startEditing() }
     @objc func reconnectFromMenu() { renderer.reconnect() }
     @objc func togglePowerFromMenu() { togglePower() }
+    @objc func editMugFromMenu() { startMugEditing() }
+
+    // MARK: 杯子调整
+
+    func startMugEditing() {
+        guard !editing else { return }
+        editingMug = true
+        hitWindow?.orderOut(nil)
+        hitWindow = nil
+        hitView = nil
+        mugWindow?.orderOut(nil)
+        mugWindow = nil
+        mugEditView.center = CGPoint(x: config.mug[0], y: config.mug[1])
+        mugEditView.side = CGFloat(config.mugSize)
+        mugEditView.isHidden = false
+        window.level = .floating
+        window.ignoresMouseEvents = false
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(mugEditView)
+        NSApp.activate(ignoringOtherApps: true)
+        Debug.log("mug edit start center=\(config.mug) side=\(config.mugSize)")
+    }
+
+    func endMugEditing(save: Bool) {
+        editingMug = false
+        try? FileManager.default.removeItem(atPath: mugEditFlag)
+        if save {
+            config.save()
+            Debug.log("mug edit save center=\(config.mug) side=\(config.mugSize)")
+        }
+        window?.orderOut(nil)
+        window = nil
+        editView = nil
+        mugEditView = nil
+        mugLayer = nil
+        buildWindow()
+    }
     @objc func quitFromMenu() { NSApp.terminate(nil) }
 
     // MARK: 定时巡检
@@ -874,7 +1014,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard tick % 2 == 0 else { return }
 
         // 让命中窗一直待在自己该在的层级、别被桌面盖住
-        if let w = hitWindow, !editing {
+        if let w = hitWindow, !editing, !editingMug {
             let want = hitLevel()
             if Int(w.level.rawValue) != want {
                 w.level = NSWindow.Level(rawValue: want)
@@ -886,7 +1026,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // 马克杯的命中窗也跟着巡检，别被桌面盖住
-        if let w = mugWindow, !editing {
+        if let w = mugWindow, !editing, !editingMug {
             let want = hitLevel()
             if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
             w.orderFrontRegardless()
@@ -894,6 +1034,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
+
+        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug {
+            try? FileManager.default.removeItem(atPath: mugEditFlag)
+            startMugEditing()
+        }
 
         if FileManager.default.fileExists(atPath: menuFlag), !editing {
             try? FileManager.default.removeItem(atPath: menuFlag)
@@ -908,6 +1053,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hitView = nil
         mugWindow?.orderOut(nil)
         mugWindow = nil
+        mugEditView?.isHidden = true
+        editingMug = false
         editView.quad = config.quad
         renderer.apply(quad: config.quad)
         editView.isHidden = false
