@@ -1848,7 +1848,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     @objc func statusItemClicked(_ sender: NSStatusBarButton) {
         if statusPoppingUp { return }
         let e = NSApp.currentEvent
-        let wantsMenu = (e?.type == .rightMouseUp) || (e?.modifierFlags.contains(.option) ?? false)
+        let flags = e?.modifierFlags ?? []
+        // 只有"干净的左键"才算快捷操作；右键 / ⌃点 / ⌥点 / 判断不出事件时都走菜单，保证菜单永远进得去
+        let plainLeft = (e?.type == .leftMouseUp) && !flags.contains(.option) && !flags.contains(.control)
+        let wantsMenu = !plainLeft
         if wantsMenu, let m = statusMenu {
             statusPoppingUp = true
             statusItem?.menu = m
