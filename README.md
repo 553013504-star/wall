@@ -53,8 +53,12 @@
   关机时 `render()` 不再等视频帧，直接把预先画好的"黑玻璃" `CIImage` 走同一条透视链路，所以关机画面也严丝合缝贴在墙上。
 - 分辨率自适应：`config.json` 里的所有坐标都是"点"，并额外记着写下它们时的屏幕大小（`refW` / `refH`）。
   启动时会跑 `TVConfig.fit(to:)`；运行中改系统"缩放"、换显示器、分辨率变化，也会收到
-  `NSApplication.didChangeScreenParametersNotification` 后立刻按比例换算电视四角、杯子、射灯、幕布并 `execv` 自重启重建窗口
-  （PID 不变，重启时带 `WALLTV_RELAUNCH=1` 绕过单实例保护）。
+  `NSApplication.didChangeScreenParametersNotification` 后立刻按比例换算电视四角、杯子、射灯、幕布并自重启重建窗口。
+  重启方式是「起一个新进程（`open -n`）再退出旧进程」，PID 会变，并在配置目录留一张 `relaunch.on` 纸条绕过单实例保护。
+  早先用的是 `execv` 原地换进程镜像（PID 不变），但那样系统菜单栏服务不会重新登记状态栏项，
+  重启完菜单栏那颗 tv 图标就消失了 —— 所以改成新进程重启。
+  另外还有一道自检：状态栏项的按钮连续约 4 秒找不到所属窗口就重建一次（60 秒冷却、最多 5 次），
+  防止系统菜单栏自身重建后图标丢失。
   所以不会再有"电视、马克杯跑到屏幕外、只剩卷轴盒孤零零挂在半空"这种情况；
   需要手动强制重算时：`touch "~/Library/Application Support/WallTV/screenfit.on"` 或双击 `摆在当前屏幕.command`。
 - 单实例保护：开机自启（LaunchAgent）和手动双击同时触发时，后启动的一只直接退出，不会叠出两套窗口。

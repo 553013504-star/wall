@@ -960,6 +960,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     private var lastPowerFlip = Date.distantPast
     private var tick = 0
     private var timer: Timer?
+    // 菜单栏图标自检用
+    private var statusMissTicks = 0
+    private var statusFixCount = 0
+    private var lastStatusFix = Date.distantPast
     let editFlag = ("~/Library/Application Support/WallTV/edit.on" as NSString).expandingTildeInPath
     let menuFlag = ("~/Library/Application Support/WallTV/menu.on" as NSString).expandingTildeInPath
     let powerFlag = ("~/Library/Application Support/WallTV/power.on" as NSString).expandingTildeInPath
@@ -1013,8 +1017,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 只允许一只实例：开机自启 + 手动打开同时发生时，别叠出两套窗口
-        // 自我重启（execv）会带着这个环境变量回来，那种情况要放行
-        let isRelaunch = ProcessInfo.processInfo.environment["WALLTV_RELAUNCH"] == "1"
+        // 自我重启会留一张 relaunch.on 的纸条（新进程 PID 会变），那种情况要放行
+        let relaunchFlag = ("~/Library/Application Support/WallTV/relaunch.on" as NSString).expandingTildeInPath
+        let flagRelaunch = FileManager.default.fileExists(atPath: relaunchFlag)
+        if flagRelaunch { try? FileManager.default.removeItem(atPath: relaunchFlag) }
+        let isRelaunch = flagRelaunch || ProcessInfo.processInfo.environment["WALLTV_RELAUNCH"] == "1"
         unsetenv("WALLTV_RELAUNCH")
         let me = ProcessInfo.processInfo.processIdentifier
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: "local.walltv")
@@ -1056,20 +1063,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         relaunchSelf()
     }
 
-    /// 原地换一个进程镜像重启自己：PID 不变，不会和单实例保护打架，窗口与播放器全部按新屏幕重建
+    /// 重启自己：新开一个进程再退出本进程（PID 会变）。
+    /// 早先用 execv 原地换进程镜像，PID 不变，但系统菜单栏服务不会重新登记状态栏项，
+    /// 结果是重启完菜单栏那颗图标就没了 —— 所以改成起新进程 + 自己退出。
     func relaunchSelf() {
-        guard let exe = Bundle.main.executablePath ?? CommandLine.arguments.first else {
-            NSApp.terminate(nil)
-            return
+        let flag = ("~/Library/Application Support/WallTV/relaunch.on" as NSString).expandingTildeInPath
+        try? "1".write(toFile: flag, atomically: true, encoding: .utf8)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-n", Bundle.main.bundlePath]
+        do {
+            try p.run()
+            p.waitUntilExit()
+            Debug.log("relaunch via open -n \(Bundle.main.bundlePath)")
+        } catch {
+            Debug.log("relaunch spawn failed: \(error)")
         }
-        let argv = UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>.allocate(capacity: 2)
-        argv[0] = strdup(exe)
-        argv[1] = nil
-        setenv("WALLTV_RELAUNCH", "1", 1)
-        execv(exe, argv)
-        // 走到这里说明 execv 失败，退回普通重启
-        Debug.log("execv failed, terminating")
-        NSApp.terminate(nil)
+        exit(0)
     }
 
     func buildWindow() {
@@ -2020,6 +2030,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     func timerTick() {
         tick += 1
         guard tick % 2 == 0 else { return }
+
+        // 菜单栏图标自检：系统菜单栏偶尔会把图标弄丢（换缩放、重建菜单栏、重启进程镜像），
+        // 连续一段时间找不到按钮所在的窗口就重建一次，避免"菜单栏里找不到 WallTV"
+        if let si = statusItem {
+            if si.button?.window == nil {
+                statusMissTicks += 1
+                if statusMissTicks >= 10,
+                   Date().timeIntervalSince(lastStatusFix) > 60,
+                   statusFixCount < 5 {
+                    Debug.log("status item lost (miss=\(statusMissTicks)), rebuilding")
+                    NSStatusBar.system.removeStatusItem(si)
+                    statusItem = nil
+                    statusMenu = nil
+                    buildStatusItem()
+                    lastStatusFix = Date()
+                    statusFixCount += 1
+                    statusMissTicks = 0
+                }
+            } else {
+                statusMissTicks = 0
+                if statusFixCount > 0, Date().timeIntervalSince(lastStatusFix) > 300 { statusFixCount = 0 }
+            }
+        }
 
         // 两只灯的点击窗也要跟着抬层
         if !editing, !editingMug, !editingScreen, !editingLamps {
