@@ -81,6 +81,8 @@ struct TVConfig: Codable {
     var mugSize: Double = 104
     /// 天花板两只射灯的黄光位置：每项 [中心x, 中心y, 亮斑宽, 亮斑高]
     var lamps: [[Double]] = [[1917, 169, 76, 42], [1780, 293, 62, 36]]
+    /// 投影幕布：[中心x, 中心y, 宽度]（屏幕坐标／点／左上原点）；空＝按电视自动算
+    var screen: [Double] = []
 
     static let path = ("~/Library/Application Support/WallTV/config.json" as NSString).expandingTildeInPath
 
@@ -102,6 +104,8 @@ struct TVConfig: Codable {
         mugSize = min(max(mugSize, 40), 400)
         lamps = try c.decodeIfPresent([[Double]].self, forKey: .lamps)
             ?? [[1917, 169, 76, 42], [1780, 293, 62, 36]]
+        screen = try c.decodeIfPresent([Double].self, forKey: .screen) ?? []
+        if screen.count != 3 { screen = [] }
         if channels.isEmpty { channels = Channel.defaults }
         selected = min(max(selected, 0), channels.count - 1)
     }
@@ -559,6 +563,8 @@ final class MugEditView: NSView {
     /// 高/宽比；天花板透视里的吸顶件是椭圆的，杯子保持 1
     var aspect: CGFloat = 1 { didSet { needsDisplay = true } }
     var label = "拖杯子挪位置 · 拖四角缩放"
+    /// 允许的边长范围（杯子 40~400，幕布可以大得多）
+    var sideRange: ClosedRange<CGFloat> = 40...400
     var onChange: ((CGPoint, CGFloat) -> Void)?
     var onDone: (() -> Void)?
     private var draggingCorner = false
@@ -621,7 +627,7 @@ final class MugEditView: NSView {
         if draggingCorner {
             // 中心不动，按到中心的距离等比缩放
             let d = max(abs(p.x - center.x), abs(p.y - center.y) / max(aspect, 0.2)) * 2
-            side = min(max(d, 40), 400)
+            side = min(max(d, sideRange.lowerBound), sideRange.upperBound)
             onChange?(center, side)
         } else if moving {
             center = CGPoint(x: center.x + (p.x - lastPoint.x), y: center.y + (p.y - lastPoint.y))
@@ -652,9 +658,8 @@ enum Debug {
 final class HitView: NSView {
     var quad: [CGPoint] = []              // 屏幕坐标，左上原点
     var onTripleClick: ((NSPoint) -> Void)?
-    var onDoubleClick: (() -> Void)?      // 双击：放下幕布 / 收起幕布
+    var onDoubleClick: (() -> Void)?      // 只有幕布命中窗用（双击收起幕布）
     private var taps: [Date] = []         // 自己数三击，不依赖 clickCount
-    private var pendingDouble: DispatchWorkItem?
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -672,8 +677,6 @@ final class HitView: NSView {
         let now = Date()
         taps = taps.filter { now.timeIntervalSince($0) < 1.6 }
         taps.append(now)
-        pendingDouble?.cancel()           // 有新点击就先撤掉待执行的"双击摆正"
-        pendingDouble = nil
 
         if event.clickCount >= 3 || taps.count >= 3 {
             taps.removeAll()
@@ -681,22 +684,29 @@ final class HitView: NSView {
             onTripleClick?(NSEvent.mouseLocation)
             return
         }
-
-        // 双击判定：等 0.42s，确认没有第三下再动作（否则三击换台会被抢先）
-        if event.clickCount == 2 || taps.count == 2 {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, self.taps.count == 2 else { return }
-                self.taps.removeAll()
-                Debug.log("double -> straighten")
-                self.onDoubleClick?()
-            }
-            pendingDouble = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
+        if event.clickCount == 2 {
+            Debug.log("double -> curtain up")
+            onDoubleClick?()
         }
     }
 }
 
 // MARK: - 电源开关：茶几上的黑色马克杯
+
+/// 常驻在桌面上的幕布卷轴盒：双击＝放下 / 收起幕布
+final class CaseHitView: NSView {
+    var onDouble: (() -> Void)?
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func hitTest(_ point: NSPoint) -> NSView? { self }
+
+    override func mouseDown(with event: NSEvent) {
+        Debug.log("case click n=\(event.clickCount)")
+        if event.clickCount == 2 { onDouble?() }
+    }
+    override func rightMouseDown(with event: NSEvent) { onDouble?() }
+}
 
 final class MugHitView: NSView {
     var onTap: (() -> Void)?
@@ -720,139 +730,139 @@ enum CurtainArt {
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
-    /// 布面四周的黑边（点）：左右 / 底（顶边藏在卷轴盒里）
-    static let sideBorder: CGFloat = 17
-    static let bottomBorder: CGFloat = 40
+    private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor {
+        NSColor(srgbRed: r, green: g, blue: b, alpha: a).cgColor
+    }
 
-    /// 布面：黑色包边 + 中间一块哑光白投影面（带织纹与贴边内阴影）
-    static func fabric(size: CGSize) -> CGImage? {
+    private static func vgrad(_ c: CGContext, _ yTop: CGFloat, _ yBot: CGFloat,
+                              _ colors: [CGColor], _ locs: [CGFloat]) {
+        guard let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                 colors: colors as CFArray, locations: locs) else { return }
+        c.drawLinearGradient(g, start: CGPoint(x: 0, y: yTop), end: CGPoint(x: 0, y: yBot), options: [])
+    }
+
+    /// 幕布布面：黑绒包边 + 亚光白投影面（家用下拉式投影幕）
+    static func fabric(size: CGSize, border: CGFloat, barH: CGFloat) -> CGImage? {
         let s: CGFloat = 2
         let w = Int(size.width * s), h = Int(size.height * s)
-        guard w > 2, h > 2, let c = ctx(w, h) else { return nil }
+        guard w > 4, h > 4, let c = ctx(w, h) else { return nil }
         let W = CGFloat(w), H = CGFloat(h)
-        let board = CGRect(x: sideBorder * s, y: bottomBorder * s,
-                           width: W - sideBorder * s * 2, height: H - bottomBorder * s)
-        guard board.width > 4, board.height > 4 else { return nil }
+        let b = border * s, bh = barH * s
+        let face = CGRect(x: b, y: bh, width: W - b * 2, height: H - bh - b)
+        guard face.width > 6, face.height > 6 else { return nil }
 
-        // 包边：近黑，带一点绒面渐变
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [NSColor(srgbRed: 0.078, green: 0.079, blue: 0.088, alpha: 1).cgColor,
-                                       NSColor(srgbRed: 0.040, green: 0.041, blue: 0.046, alpha: 1).cgColor] as CFArray,
-                              locations: [0, 1]) {
-            c.drawLinearGradient(g, start: CGPoint(x: 0, y: H), end: CGPoint(x: 0, y: 0), options: [])
-        }
+        // 黑绒包边
+        vgrad(c, H, 0, [rgb(0.090, 0.092, 0.100), rgb(0.040, 0.042, 0.047)], [0, 1])
+        c.setFillColor(rgb(0.040, 0.042, 0.047))
+        c.fill(CGRect(x: 0, y: 0, width: W, height: bh))
 
-        // 投影面：哑光白，微暖，上亮下暗
+        // 投影面：几乎纯白，只有极淡的上下过渡
         c.saveGState()
-        c.clip(to: board)
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [NSColor(srgbRed: 0.858, green: 0.850, blue: 0.834, alpha: 1).cgColor,
-                                       NSColor(srgbRed: 0.792, green: 0.785, blue: 0.770, alpha: 1).cgColor,
-                                       NSColor(srgbRed: 0.702, green: 0.696, blue: 0.684, alpha: 1).cgColor] as CFArray,
-                              locations: [0, 0.6, 1]) {
-            c.drawLinearGradient(g, start: CGPoint(x: 0, y: board.maxY), end: CGPoint(x: 0, y: board.minY),
-                                 options: [])
-        }
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [NSColor.white.withAlphaComponent(0.10).cgColor,
-                                       NSColor.white.withAlphaComponent(0.0).cgColor] as CFArray,
-                              locations: [0, 1]) {
-            c.drawRadialGradient(g, startCenter: CGPoint(x: board.midX, y: board.midY + board.height * 0.1),
-                                 startRadius: 0,
-                                 endCenter: CGPoint(x: board.midX, y: board.midY + board.height * 0.1),
-                                 endRadius: board.width * 0.8, options: [])
-        }
-
-        // 织纹：极细的经纬噪点 + 竖向拉丝
+        c.clip(to: face)
+        vgrad(c, face.maxY, face.minY,
+              [rgb(0.982, 0.982, 0.974), rgb(0.958, 0.958, 0.949), rgb(0.974, 0.974, 0.966)],
+              [0, 0.62, 1])
         var seed: UInt64 = 0x2545F4914F6CDD1D
         func rnd() -> Double {
             seed = seed &* 6364136223846793005 &+ 1442695040888963407
             return Double((seed >> 33) % 10000) / 10000.0
         }
-        for _ in 0..<5200 {
-            let x = board.minX + rnd() * board.width
-            let y = board.minY + rnd() * board.height
-            let light = rnd() > 0.45
-            let a = 0.020 + rnd() * 0.020
-            c.setFillColor((light ? NSColor.white : NSColor.black).withAlphaComponent(a).cgColor)
-            c.fill(CGRect(x: x, y: y, width: 1.3, height: 1.3))
+        for _ in 0..<2600 {
+            let x = face.minX + rnd() * face.width
+            let y = face.minY + rnd() * face.height
+            let light = rnd() > 0.5
+            c.setFillColor((light ? NSColor.white : NSColor.black).withAlphaComponent(0.008 + rnd() * 0.012).cgColor)
+            c.fill(CGRect(x: x, y: y, width: 1.2, height: 1.2))
         }
-        var sx = board.minX
-        while sx < board.maxX {
-            c.setFillColor(NSColor.black.withAlphaComponent(0.012).cgColor)
-            c.fill(CGRect(x: sx, y: board.minY, width: 0.9, height: board.height))
-            sx += 4
-        }
-
-        // 贴边内阴影：布面绷在框上，四周压一点暗
-        let d: CGFloat = 26 * s
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [NSColor.black.withAlphaComponent(0.20).cgColor,
-                                       NSColor.black.withAlphaComponent(0.0).cgColor] as CFArray,
-                              locations: [0, 1]) {
-            c.drawLinearGradient(g, start: CGPoint(x: board.minX, y: board.midY),
-                                 end: CGPoint(x: board.minX + d, y: board.midY), options: [])
-            c.drawLinearGradient(g, start: CGPoint(x: board.maxX, y: board.midY),
-                                 end: CGPoint(x: board.maxX - d, y: board.midY), options: [])
-            c.drawLinearGradient(g, start: CGPoint(x: board.midX, y: board.minY),
-                                 end: CGPoint(x: board.midX, y: board.minY + d * 0.8), options: [])
-            c.drawLinearGradient(g, start: CGPoint(x: board.midX, y: board.maxY),
-                                 end: CGPoint(x: board.midX, y: board.maxY - d * 1.1), options: [])
+        let d: CGFloat = 13 * s
+        for (p0, p1) in [(CGPoint(x: face.minX, y: face.midY), CGPoint(x: face.minX + d, y: face.midY)),
+                         (CGPoint(x: face.maxX, y: face.midY), CGPoint(x: face.maxX - d, y: face.midY)),
+                         (CGPoint(x: face.midX, y: face.minY), CGPoint(x: face.midX, y: face.minY + d * 0.7)),
+                         (CGPoint(x: face.midX, y: face.maxY), CGPoint(x: face.midX, y: face.maxY - d * 0.6))] {
+            if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                  colors: [rgb(0, 0, 0, 0.075), rgb(0, 0, 0, 0)] as CFArray, locations: [0, 1]) {
+                c.drawLinearGradient(g, start: p0, end: p1, options: [])
+            }
         }
         c.restoreGState()
 
-        // 白面外沿一道极细的暗缝，像布面收边
-        c.setStrokeColor(NSColor.black.withAlphaComponent(0.55).cgColor)
-        c.setLineWidth(1.2)
-        c.stroke(board.insetBy(dx: -0.6, dy: -0.6))
+        // 幕面与包边之间的一线暗缝
+        c.setStrokeColor(rgb(0, 0, 0, 0.55))
+        c.setLineWidth(1.0)
+        c.stroke(face.insetBy(dx: -0.5, dy: -0.5))
         return c.makeImage()
     }
 
-    /// 下坠配重杆（幕布前沿的那根金属边）
-    static func bar(width: CGFloat) -> CGImage? {
+    /// 底杆：和卷轴盒同色的银白铝杆（上沿一道暗缝）
+    static func bar(width: CGFloat, height barH: CGFloat) -> CGImage? {
         let s: CGFloat = 2
-        let w = Int(width * s), h = 36
-        guard w > 2, let c = ctx(w, h) else { return nil }
-        let W = CGFloat(w), H = CGFloat(h)
-        let r = CGRect(x: 0, y: 0, width: W, height: H)
-        let path = CGPath(roundedRect: r.insetBy(dx: 1, dy: 1), cornerWidth: 5, cornerHeight: 5, transform: nil)
-        c.saveGState()
-        c.addPath(path)
-        c.clip()
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [NSColor(srgbRed: 0.255, green: 0.262, blue: 0.278, alpha: 1).cgColor,
-                                       NSColor(srgbRed: 0.115, green: 0.118, blue: 0.128, alpha: 1).cgColor] as CFArray,
-                              locations: [0, 1]) {
-            c.drawLinearGradient(g, start: CGPoint(x: 0, y: H), end: CGPoint(x: 0, y: 0), options: [])
-        }
-        c.setFillColor(NSColor.white.withAlphaComponent(0.16).cgColor)
-        c.fill(CGRect(x: 0, y: H - 3, width: W, height: 1.6))
-        c.setFillColor(NSColor.black.withAlphaComponent(0.35).cgColor)
-        c.fill(CGRect(x: 0, y: 0, width: W, height: 4))
-        c.restoreGState()
-        return c.makeImage()
-    }
-
-    /// 卷轴盒（挂在天花板下方，布从这里吐出来）
-    static func cassette(width: CGFloat) -> CGImage? {
-        let s: CGFloat = 2
-        let w = Int(width * s), h = 30
-        guard w > 2, let c = ctx(w, h) else { return nil }
+        let w = Int(width * s), h = Int(max(barH * s, 8))
+        guard w > 2, h > 2, let c = ctx(w, h) else { return nil }
         let W = CGFloat(w), H = CGFloat(h)
         c.saveGState()
         c.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: W, height: H),
-                         cornerWidth: 3, cornerHeight: 3, transform: nil))
+                         cornerWidth: 1.6 * s, cornerHeight: 1.6 * s, transform: nil))
         c.clip()
-        if let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                              colors: [NSColor(srgbRed: 0.175, green: 0.180, blue: 0.192, alpha: 1).cgColor,
-                                       NSColor(srgbRed: 0.088, green: 0.090, blue: 0.098, alpha: 1).cgColor] as CFArray,
-                              locations: [0, 1]) {
-            c.drawLinearGradient(g, start: CGPoint(x: 0, y: H), end: CGPoint(x: 0, y: 0), options: [])
-        }
-        c.setFillColor(NSColor.white.withAlphaComponent(0.14).cgColor)
-        c.fill(CGRect(x: 0, y: H - 2, width: W, height: 1.4))
-        c.setFillColor(NSColor.black.withAlphaComponent(0.55).cgColor)
-        c.fill(CGRect(x: 0, y: 0, width: W, height: 5))
+        vgrad(c, H, 0, [rgb(0.905, 0.910, 0.918), rgb(0.972, 0.975, 0.980),
+                        rgb(0.845, 0.852, 0.862), rgb(0.735, 0.742, 0.755)],
+              [0, 0.30, 0.72, 1])
+        c.setFillColor(rgb(0, 0, 0, 0.60))
+        c.fill(CGRect(x: 0, y: H - 1.8, width: W, height: 1.8))
+        c.setFillColor(rgb(1, 1, 1, 0.55))
+        c.fill(CGRect(x: 0, y: H - 3.4, width: W, height: 1.0))
+        c.setFillColor(rgb(0, 0, 0, 0.22))
+        c.fill(CGRect(x: 0, y: 0, width: W, height: 1.6))
+        c.restoreGState()
+        return c.makeImage()
+    }
+
+    /// 拉绳：底杆中间垂下来的浅色细绳，尾端一个小环
+    static func cord(width cw: CGFloat, height ch: CGFloat) -> CGImage? {
+        let s: CGFloat = 2
+        let w = Int(cw * s), h = Int(max(ch * s, 8))
+        guard w > 4, h > 4, let c = ctx(w, h) else { return nil }
+        let W = CGFloat(w), H = CGFloat(h)
+        let mid = W / 2
+        c.setLineCap(.round)
+        let tail: CGFloat = 5 * s
+        c.setStrokeColor(rgb(0.90, 0.91, 0.92, 0.92))
+        c.setLineWidth(1.7 * s)
+        c.move(to: CGPoint(x: mid, y: H))
+        c.addLine(to: CGPoint(x: mid, y: tail + 6 * s))
+        c.strokePath()
+        let rl: CGFloat = 3.4 * s
+        c.setStrokeColor(rgb(0.92, 0.93, 0.94, 0.95))
+        c.setLineWidth(1.5 * s)
+        c.strokeEllipse(in: CGRect(x: mid - rl, y: tail + 6 * s - rl * 2, width: rl * 2, height: rl * 2))
+        c.setFillColor(rgb(0.55, 0.56, 0.58, 0.95))
+        c.fillEllipse(in: CGRect(x: mid - 1.6 * s, y: tail, width: 3.2 * s, height: 3.2 * s))
+        return c.makeImage()
+    }
+
+    /// 卷轴盒：银白铝壳
+    static func cassette(width: CGFloat, height ch: CGFloat) -> CGImage? {
+        let s: CGFloat = 2
+        let w = Int(width * s), h = Int(max(ch * s, 10))
+        guard w > 2, h > 2, let c = ctx(w, h) else { return nil }
+        let W = CGFloat(w), H = CGFloat(h)
+        c.saveGState()
+        c.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: W, height: H),
+                         cornerWidth: 2.5 * s, cornerHeight: 2.5 * s, transform: nil))
+        c.clip()
+        vgrad(c, H, 0, [rgb(0.972, 0.975, 0.980), rgb(0.878, 0.884, 0.893),
+                        rgb(0.756, 0.763, 0.775), rgb(0.905, 0.910, 0.918)],
+              [0, 0.34, 0.82, 1])
+        c.setFillColor(rgb(1, 1, 1, 0.75))
+        c.fill(CGRect(x: 0, y: H - 2.0, width: W, height: 1.2))
+        c.setFillColor(rgb(0, 0, 0, 0.55))
+        c.fill(CGRect(x: 0, y: 0, width: W, height: 2.6))
+        let capW = 4.5 * s
+        c.setFillColor(rgb(0.845, 0.852, 0.862))
+        c.fill(CGRect(x: 0, y: 0, width: capW, height: H))
+        c.fill(CGRect(x: W - capW, y: 0, width: capW, height: H))
+        c.setFillColor(rgb(0, 0, 0, 0.20))
+        c.fill(CGRect(x: capW, y: 0, width: 0.9, height: H))
+        c.fill(CGRect(x: W - capW - 0.9, y: 0, width: 0.9, height: H))
         c.restoreGState()
         return c.makeImage()
     }
@@ -876,16 +886,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     var lampOff: [CALayer] = []
     var lampWindows: [NSWindow] = []
     let mugEditFlag = ("~/Library/Application Support/WallTV/mugedit.on" as NSString).expandingTildeInPath
+    let screenEditFlag = ("~/Library/Application Support/WallTV/screenedit.on" as NSString).expandingTildeInPath
     // 幕布（双击电视放下 / 再双击收起）
     var curtainContainer: CALayer?
     var curtainMask: CALayer?
     var curtainVideo: CALayer?
     var curtainBar: CALayer?
     var curtainCassette: CALayer?
+    var curtainCord: CALayer?
     var curtainWindow: NSWindow?
+    var caseWindow: NSWindow?
+    var caseView: CaseHitView?
     private var curtainDown = false
     private var curtainAnimating = false
     private var frameCtx: CIContext?
+    // 神奇效果（genie）：画面从电视里被吸进幕布下缘，再从那条缝里绽开铺满幕布
+    private var curtainLogged = false
+    // 幕布摆位（拖动移位 / 拖四角缩放）
+    var screenEditView: MugEditView!
+    private var editingScreen = false
+    private let genieCtx = CIContext(options: [.useSoftwareRenderer: false])
     /// 幕布降下 / 收起各用多久（秒）
     let dropDuration: CFTimeInterval = 2.2
     let liftDuration: CFTimeInterval = 1.6
@@ -990,11 +1010,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         mugEditView.onDone = { [weak self] in self?.endMugEditing(save: true) }
         view.addSubview(mugEditView)
 
+        screenEditView = MugEditView(frame: NSRect(origin: .zero, size: f.size))
+        screenEditView.label = "拖幕布挪位置 · 拖四角缩放"
+        screenEditView.sideRange = 180...2100
+        screenEditView.isHidden = true
+        screenEditView.onChange = { [weak self] c, sz in
+            guard let self else { return }
+            self.config.screen = [Double(c.x), Double(c.y), Double(sz)]
+            self.buildCurtain()
+            self.showScreenStatic()
+            self.curtainCord?.isHidden = false
+            self.curtainCassette?.isHidden = false
+            self.curtainCassette?.opacity = 1
+        }
+        screenEditView.onDone = { [weak self] in self?.endScreenEditing(save: true) }
+        view.addSubview(screenEditView)
+
 
         window.contentView = view
         window.orderFrontRegardless()
         renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
-        renderer.onFrame = { [weak self] img in self?.pushCurtainFrame(img) }
+        renderer.onFrame = { [weak self] img in
+            guard let self else { return }
+            self.pushCurtainFrame(img)
+        }
         renderer.blackout = false
         curtainDown = false
         curtainAnimating = false
@@ -1122,119 +1161,184 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     // MARK: 幕布（双击电视缓缓降下，画面转到幕布上；再双击收起）
 
     /// 幕布几何：卷轴盒挂在电视上方 40 点，布面兜到电视下沿往下 26 点
-    func curtainLayout() -> (cassette: CGRect, fabric: CGRect) {
+    struct ScreenGeo {
+        var width: CGFloat
+        var border: CGFloat
+        var barH: CGFloat
+        var cordH: CGFloat
+        var fabric: CGRect        // 幕布整体（含包边与底杆），屏幕坐标／点／左上原点
+        var cassette: CGRect      // 卷轴盒
+        var inner: CGRect         // 画面区，容器坐标（未翻转，原点在左下）
+        var innerSize: CGSize
+        var fabricLayer: CGRect   // 同上，但换成图层坐标（原点左下，给 CALayer 用）
+        var cassetteLayer: CGRect
+    }
+
+    /// 幕面固定 16:9；位置与宽度可被用户拖动并写进 config.screen
+    func screenGeo() -> ScreenGeo {
         let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
-        let H = screen.frame.height
         let q = config.quad
         let minX = q.map { $0.x }.min()!, maxX = q.map { $0.x }.max()!
         let minY = q.map { $0.y }.min()!, maxY = q.map { $0.y }.max()!
-        let cx = (minX + maxX) / 2
-        var w = (maxX - minX) + 64          // 比电视略宽，能把电视整个盖住
-        let topY = H - minY
-        let botY = H - maxY
-        let cassH: CGFloat = 15
-        // 别越过屏幕边（电视本来就贴右墙，右边只剩几十点）
-        let margin: CGFloat = 10
-        if cx + w / 2 > screen.frame.width - margin {
-            w = (screen.frame.width - margin - cx) * 2
+        var cx = (minX + maxX) / 2
+        var cy = minY               // 默认把卷轴盒挂在电视上沿一点点（像真挂在墙上）
+        var w = (maxX - minX) + 20          // 默认比电视略宽一点点
+        if config.screen.count == 3 {
+            cx = CGFloat(config.screen[0]); cy = CGFloat(config.screen[1]); w = CGFloat(config.screen[2])
         }
-        if cx - w / 2 < margin { w = (cx - margin) * 2 }
-        let cassette = CGRect(x: cx - w / 2 - 7, y: topY + 40 - cassH, width: w + 14, height: cassH)
-        let fabricTop = cassette.minY - 1
-        let fabricBot = botY - 58      // 下沿拖到壁炉上方一点，才像一块挂下来的布
-        let fabric = CGRect(x: cx - w / 2, y: fabricBot, width: w,
-                            height: max(30, fabricTop - fabricBot))
-        return (cassette, fabric)
+        let margin: CGFloat = 10
+        w = min(max(w, 180), screen.frame.width - margin * 2)
+
+        let b = max(5, (w * 0.013).rounded())
+        let innerW = w - b * 2
+        let innerH = (innerW * 9 / 16).rounded()
+        let barH = max(10, (w * 0.022).rounded())
+        let cordH = max(18, (w * 0.070).rounded())
+        let cassH = max(13, (w * 0.038).rounded())
+        let fabricH = b + innerH + barH
+
+        cx = min(max(cx, margin + w / 2), screen.frame.width - margin - w / 2)
+        if config.screen.count != 3 { cy = cy - 6 + fabricH / 2 }
+        cy = min(max(cy, cassH + fabricH / 2), screen.frame.height - fabricH / 2 - margin)
+
+        let fabric = CGRect(x: (cx - w / 2).rounded(), y: (cy - fabricH / 2).rounded(),
+                            width: w, height: fabricH)
+        let cassette = CGRect(x: fabric.minX - 5, y: fabric.minY - cassH + 3,
+                              width: w + 10, height: cassH)
+        let inner = CGRect(x: b, y: barH, width: innerW, height: innerH)
+        let SH = screen.frame.height
+        func flipY(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX, y: SH - r.maxY, width: r.width, height: r.height)
+        }
+        return ScreenGeo(width: w, border: b, barH: barH, cordH: cordH,
+                         fabric: fabric, cassette: cassette, inner: inner,
+                         innerSize: CGSize(width: innerW, height: innerH),
+                         fabricLayer: flipY(fabric), cassetteLayer: flipY(cassette))
     }
 
     func buildCurtain() {
         curtainContainer?.removeFromSuperlayer()
         curtainCassette?.removeFromSuperlayer()
+        curtainCord?.removeFromSuperlayer()
         curtainContainer = nil; curtainCassette = nil; curtainMask = nil
-        curtainVideo = nil; curtainBar = nil
+        curtainVideo = nil; curtainBar = nil; curtainCord = nil
         guard let root = window.contentView?.layer else { return }
-        let L = curtainLayout()
+        let g = screenGeo()
 
         let container = CALayer()
-        container.frame = L.fabric
+        container.frame = g.fabricLayer
         container.isHidden = true
         // 幕布挂在墙前面：给个软阴影，才不会像贴在墙上的一块板
         container.shadowColor = NSColor.black.cgColor
-        container.shadowOpacity = 0.55
-        container.shadowRadius = 22
-        container.shadowOffset = CGSize(width: -8, height: -6)
+        container.shadowOpacity = 0.5
+        container.shadowRadius = 18
+        container.shadowOffset = CGSize(width: -7, height: -5)
 
         // 遮罩：布面从卷轴处一点点"吐"出来（高度 0 → 全高）
         let mask = CALayer()
         mask.backgroundColor = NSColor.black.cgColor
         mask.anchorPoint = CGPoint(x: 0, y: 1)
-        mask.position = CGPoint(x: 0, y: L.fabric.height)
-        mask.bounds = CGRect(x: 0, y: 0, width: L.fabric.width, height: 0)
+        mask.position = CGPoint(x: 0, y: g.fabric.height)
+        mask.bounds = CGRect(x: 0, y: 0, width: g.fabric.width, height: 0)
         container.mask = mask
 
         let fabric = CALayer()
-        fabric.frame = CGRect(origin: .zero, size: L.fabric.size)
-        fabric.contents = CurtainArt.fabric(size: L.fabric.size)
+        fabric.frame = CGRect(origin: .zero, size: g.fabric.size)
+        fabric.contents = CurtainArt.fabric(size: g.fabric.size, border: g.border, barH: g.barH)
         fabric.contentsGravity = .resize
         fabric.contentsScale = 2
         container.addSublayer(fabric)
 
-        // 画面区：正好落在布面中间那块白投影面上（和电视上看到的是同一块构图）
-        let vw = max(40, L.fabric.width - CurtainArt.sideBorder * 2)
-        let vh = max(40, L.fabric.height - CurtainArt.bottomBorder)
+        // 画面区：正好落在白投影面上
         let video = CALayer()
-        video.frame = CGRect(x: CurtainArt.sideBorder, y: CurtainArt.bottomBorder,
-                             width: vw, height: vh)
+        video.frame = g.inner
         video.contentsGravity = .resize
         video.backgroundColor = NSColor.black.cgColor
         video.opacity = 0
         container.addSublayer(video)
 
-        // 前沿配重杆
+        // 前沿底杆
         let bar = CALayer()
-        bar.bounds = CGRect(x: 0, y: 0, width: L.fabric.width + 4, height: 18)
-        bar.position = CGPoint(x: L.fabric.width / 2, y: 0)
-        bar.contents = CurtainArt.bar(width: L.fabric.width + 4)
+        bar.bounds = CGRect(x: 0, y: 0, width: g.fabric.width, height: g.barH)
+        bar.position = CGPoint(x: g.fabric.width / 2, y: g.fabric.height + g.barH / 2)
+        bar.contents = CurtainArt.bar(width: g.fabric.width, height: g.barH)
         bar.contentsGravity = .resize
         bar.contentsScale = 2
         container.addSublayer(bar)
 
+        // 底杆中间垂下来的拉绳（放在遮罩之外，才会自然垂在幕布前面）
+        let cordW = max(16, (g.width * 0.055).rounded())
+        let cord = CALayer()
+        cord.anchorPoint = CGPoint(x: 0.5, y: 1)
+        cord.bounds = CGRect(x: 0, y: 0, width: cordW, height: g.cordH)
+        cord.position = CGPoint(x: g.fabricLayer.midX, y: g.fabricLayer.minY + g.fabric.height)
+        cord.contents = CurtainArt.cord(width: cordW, height: g.cordH)
+        cord.contentsGravity = .resize
+        cord.contentsScale = 2
+        cord.opacity = 0
+
         let cass = CALayer()
-        cass.frame = L.cassette
-        cass.contents = CurtainArt.cassette(width: L.cassette.width)
+        cass.frame = g.cassetteLayer
+        cass.contents = CurtainArt.cassette(width: g.cassette.width, height: g.cassette.height)
         cass.contentsGravity = .resize
         cass.contentsScale = 2
-        cass.isHidden = true
+        cass.isHidden = false        // 卷轴盒常驻在桌面上
+        cass.opacity = 1
 
         root.addSublayer(container)
+        root.addSublayer(cord)
         root.addSublayer(cass)
         curtainContainer = container
         curtainMask = mask
         curtainVideo = video
         curtainBar = bar
         curtainCassette = cass
-        Debug.log("curtain build fabric=\(L.fabric) cassette=\(L.cassette)")
+        curtainCord = cord
+        buildCaseHit()
+        Debug.log("curtain build fabric=\(g.fabric) cassette=\(g.cassette)")
+    }
+
+    /// 直接摆成"完全落下"的静态样子（编辑幕布时用）
+    func showScreenStatic() {
+        guard let c = curtainContainer, let mask = curtainMask, let cass = curtainCassette else { return }
+        let g = screenGeo()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        c.isHidden = false
+        cass.isHidden = false
+        cass.opacity = 1
+        mask.bounds = CGRect(x: 0, y: 0, width: g.fabric.width, height: g.fabric.height)
+        curtainBar?.position = CGPoint(x: g.fabric.width / 2, y: g.barH / 2)
+        curtainCord?.isHidden = false
+        curtainCord?.opacity = 1
+        curtainCord?.position = CGPoint(x: c.frame.midX, y: c.frame.minY)
+        curtainVideo?.opacity = (curtainDown && !editingScreen) ? 1 : 0
+        CATransaction.commit()
     }
 
     func lowerCurtain() {
-        guard !curtainDown, !curtainAnimating, !editing, !editingMug else { return }
+        guard !curtainDown, !curtainAnimating, !editing, !editingMug, !editingScreen else { return }
         buildCurtain()
         guard let c = curtainContainer, let mask = curtainMask, let bar = curtainBar,
-              let cass = curtainCassette else { return }
-        let W = c.bounds.width, Hh = c.bounds.height
+              let cass = curtainCassette, let cord = curtainCord else { return }
+        let g = screenGeo()
+        let W = g.fabric.width, Hh = g.fabric.height
+        let botY = c.frame.minY
         curtainAnimating = true
         c.isHidden = false
         cass.isHidden = false
+        cord.isHidden = false
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         mask.bounds = CGRect(x: 0, y: 0, width: W, height: 0)
-        bar.position = CGPoint(x: W / 2, y: 0)
+        bar.position = CGPoint(x: W / 2, y: Hh + g.barH / 2)
+        cord.position = CGPoint(x: c.frame.midX, y: botY + Hh)
+        cord.opacity = 0
         curtainVideo?.opacity = 0
         curtainVideo?.contents = nil
         cass.opacity = 0
         CATransaction.commit()
 
-        // 落下的那一秒多：只在 CATransaction 完成回调里接下一步
         let t = CAMediaTimingFunction(name: .easeInEaseOut)
         let grow = CABasicAnimation(keyPath: "bounds.size.height")
         grow.fromValue = 0
@@ -1246,19 +1350,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         mask.add(grow, forKey: "drop")
 
         let slide = CABasicAnimation(keyPath: "position.y")
-        slide.fromValue = 0
-        slide.toValue = Hh
+        slide.fromValue = Hh + g.barH / 2
+        slide.toValue = g.barH / 2
         slide.duration = dropDuration
         slide.timingFunction = t
-        bar.position = CGPoint(x: W / 2, y: Hh)
+        bar.position = CGPoint(x: W / 2, y: g.barH / 2)
         bar.add(slide, forKey: "drop")
 
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
-        fade.toValue = 1
-        fade.duration = 0.25
+        // 拉绳跟着底杆往下垂
+        let cslide = CABasicAnimation(keyPath: "position.y")
+        cslide.fromValue = botY + Hh
+        cslide.toValue = botY
+        cslide.duration = dropDuration
+        cslide.timingFunction = t
+        cord.position = CGPoint(x: c.frame.midX, y: botY)
+        cord.add(cslide, forKey: "drop")
+        let cfade = CABasicAnimation(keyPath: "opacity")
+        cfade.fromValue = 0
+        cfade.toValue = 1
+        cfade.duration = 0.2
+        cord.opacity = 1
+        cord.add(cfade, forKey: "in")
+
         cass.opacity = 1
-        cass.add(fade, forKey: "in")
         Debug.log("curtain lowering h=\(Hh) w=\(W)")
     }
 
@@ -1269,26 +1383,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         renderer.blackout = true          // 电视同时变黑屏（拉流不停，帧给幕布）
         renderer.apply(quad: config.quad)
         CATransaction.begin()
-        CATransaction.setAnimationDuration(0.4)
-        curtainVideo?.opacity = 1
+        CATransaction.setAnimationDuration(0.25)
+        curtainVideo?.opacity = 1         // 画面直接出现在幕布上
         CATransaction.commit()
+        finishCurtainLanding()
+        Debug.log("curtain down")
+    }
+
+    private func finishCurtainLanding() {
         hitWindow?.orderOut(nil)          // 幕布在前面，双击要落到幕布上
         buildCurtainHit()
-        Debug.log("curtain down")
+        Debug.log("curtain landed")
     }
 
     func raiseCurtain() {
         guard curtainDown, !curtainAnimating else { return }
+        curtainVideo?.opacity = 1
         curtainAnimating = true
         curtainVideo?.opacity = 0
         curtainVideo?.contents = nil
         renderer.blackout = false
         renderer.apply(quad: config.quad)
-        guard let c = curtainContainer, let mask = curtainMask,
-              let bar = curtainBar, let cass = curtainCassette else {
+        guard let c = curtainContainer, let mask = curtainMask, let bar = curtainBar,
+              let cass = curtainCassette, let cord = curtainCord else {
             curtainDown = false; curtainAnimating = false; return
         }
+        let g = screenGeo()
         let W = c.bounds.width
+        let Hh = c.bounds.height
+        let botY = c.frame.minY
         let t = CAMediaTimingFunction(name: .easeInEaseOut)
         let shrink = CABasicAnimation(keyPath: "bounds.size.height")
         shrink.fromValue = mask.bounds.height
@@ -1301,27 +1424,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
         let slide = CABasicAnimation(keyPath: "position.y")
         slide.fromValue = bar.position.y
-        slide.toValue = 0
+        slide.toValue = Hh + g.barH / 2
         slide.duration = liftDuration
         slide.timingFunction = t
-        bar.position = CGPoint(x: W / 2, y: 0)
+        bar.position = CGPoint(x: W / 2, y: Hh + g.barH / 2)
         bar.add(slide, forKey: "lift")
 
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
-        fade.toValue = 0
-        fade.duration = 0.2
-        fade.beginTime = CACurrentMediaTime() + liftDuration - 0.2
-        fade.fillMode = .backwards
-        cass.opacity = 1
-        cass.add(fade, forKey: "out")
+        // 拉绳跟着底杆往回抽
+        let cslide = CABasicAnimation(keyPath: "position.y")
+        cslide.fromValue = cord.position.y
+        cslide.toValue = botY + Hh
+        cslide.duration = liftDuration
+        cslide.timingFunction = t
+        cord.position = CGPoint(x: c.frame.midX, y: botY + Hh)
+        cord.add(cslide, forKey: "lift")
+        let cfade = CABasicAnimation(keyPath: "opacity")
+        cfade.fromValue = cord.opacity
+        cfade.toValue = 0
+        cfade.duration = 0.25
+        cfade.beginTime = CACurrentMediaTime() + liftDuration - 0.25
+        cfade.fillMode = .backwards
+        cord.opacity = 0
+        cord.add(cfade, forKey: "out")
 
+        cass.opacity = 1
         Debug.log("curtain raising")
     }
 
     private func curtainDidRaise() {
         curtainContainer?.isHidden = true
-        curtainCassette?.isHidden = true
+        curtainCassette?.isHidden = false      // 卷轴盒常驻
+        curtainCord?.isHidden = true
         curtainDown = false
         curtainAnimating = false
         curtainWindow?.orderOut(nil)
@@ -1342,11 +1475,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
     /// 幕布上的画面：跟电视共用同一只播放器的同一帧
     func pushCurtainFrame(_ img: CIImage) {
+        if !curtainLogged { curtainLogged = true
+            Debug.log("push frame curtainDown=\(curtainDown) anim=\(curtainAnimating) video=\(curtainVideo == nil ? "nil" : "ok")") }
         guard curtainDown, !curtainAnimating, let v = curtainVideo else { return }
         let e = img.extent
         guard e.width > 1, e.height > 1 else { return }
         if frameCtx == nil { frameCtx = CIContext(options: [.useSoftwareRenderer: false]) }
         if let cg = frameCtx!.createCGImage(img, from: e) { v.contents = cg }
+    }
+
+    /// 卷轴盒的命中窗（跟盒子同位置，常驻）
+    func buildCaseHit() {
+        caseWindow?.orderOut(nil)
+        caseWindow = nil
+        guard let cass = curtainCassette else { return }
+        let f = cass.frame
+        guard f.width > 10, f.height > 4 else { return }
+        let w = NSWindow(contentRect: f.insetBy(dx: -6, dy: -8), styleMask: [.borderless],
+                         backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.ignoresMouseEvents = false
+        w.isMovable = false
+        w.level = NSWindow.Level(rawValue: hitLevel())
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
+        let v = CaseHitView(frame: NSRect(origin: .zero, size: w.frame.size))
+        v.onDouble = { [weak self] in self?.toggleCurtain() }
+        w.contentView = v
+        w.orderFrontRegardless()
+        caseWindow = w
+        caseView = v
+        Debug.log("case hit=\(f)")
     }
 
     func buildCurtainHit() {
@@ -1418,7 +1578,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let v = HitView(frame: NSRect(origin: .zero, size: frame.size))
         v.quad = quad
         v.onTripleClick = { [weak self] p in self?.showChannelMenu(at: p) }
-        v.onDoubleClick = { [weak self] in self?.lowerCurtain() }
         w.contentView = v
         w.orderFrontRegardless()
         hitWindow = w
@@ -1511,9 +1670,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let sk = NSMenuItem(title: "声音开关", action: #selector(toggleSoundFromMenu), keyEquivalent: "")
         sk.target = self
         menu.addItem(sk)
-        let cu = NSMenuItem(title: "幕布放下 / 收起（双击电视）", action: #selector(toggleCurtainFromMenu), keyEquivalent: "")
+        let cu = NSMenuItem(title: "幕布放下 / 收起（双击卷轴盒）", action: #selector(toggleCurtainFromMenu), keyEquivalent: "")
         cu.target = self
         menu.addItem(cu)
+        let se = NSMenuItem(title: "调整幕布位置与大小…", action: #selector(editScreenFromMenu), keyEquivalent: "")
+        se.target = self
+        menu.addItem(se)
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "退出", action: #selector(quitFromMenu), keyEquivalent: "")
         quit.target = self
@@ -1531,6 +1693,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     @objc func toggleCurtainFromMenu() { toggleCurtain() }
 
     // MARK: 杯子调整
+
+    func startScreenEditing() {
+        guard !editing, !editingMug, !editingScreen, !curtainAnimating else { return }
+        editingScreen = true
+        for w in lampWindows { w.orderOut(nil) }
+        hitWindow?.orderOut(nil); hitWindow = nil; hitView = nil
+        mugWindow?.orderOut(nil); mugWindow = nil
+        curtainWindow?.orderOut(nil); curtainWindow = nil
+        caseWindow?.orderOut(nil); caseWindow = nil
+        buildCurtain()
+        showScreenStatic()
+        let g = screenGeo()
+        screenEditView.center = CGPoint(x: g.fabric.midX, y: g.fabric.midY)
+        screenEditView.side = g.width
+        screenEditView.aspect = g.fabric.height / g.width
+        screenEditView.isHidden = false
+        window.level = .floating
+        window.ignoresMouseEvents = false
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(screenEditView)
+        NSApp.activate(ignoringOtherApps: true)
+        Debug.log("screen edit start center=\(g.fabric.midX),\(g.fabric.midY) w=\(g.width)")
+    }
+
+    func endScreenEditing(save: Bool) {
+        editingScreen = false
+        try? FileManager.default.removeItem(atPath: screenEditFlag)
+        if save {
+            config.save()
+            Debug.log("screen edit save screen=\(config.screen)")
+        }
+        screenEditView.isHidden = true
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) - 1)
+        window.ignoresMouseEvents = true
+        buildCurtain()
+        if curtainDown {
+            showScreenStatic()
+            curtainWindow?.orderFrontRegardless()
+        } else {
+            curtainContainer?.isHidden = true
+            curtainCassette?.isHidden = true
+            curtainCord?.isHidden = true
+            buildHitWindow(config.quad)
+        }
+        Debug.log("screen edit end down=\(curtainDown)")
+    }
 
     func startMugEditing() {
         guard !editing else { return }
@@ -1566,6 +1774,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         mugLayer = nil
         buildWindow()
     }
+    @objc func editScreenFromMenu() {
+        window.level = .floating
+        window.orderFrontRegardless()
+        startScreenEditing()
+    }
+
     @objc func quitFromMenu() { NSApp.terminate(nil) }
 
     // MARK: 定时巡检
@@ -1575,7 +1789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         guard tick % 2 == 0 else { return }
 
         // 两只灯的点击窗也要跟着抬层
-        if !editing, !editingMug {
+        if !editing, !editingMug, !editingScreen {
             let want = hitLevel()
             for w in lampWindows {
                 if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
@@ -1603,7 +1817,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         }
 
         // 马克杯的命中窗也跟着巡检，别被桌面盖住
-        if let w = mugWindow, !editing, !editingMug {
+        if let w = caseWindow, !editing, !editingMug, !editingScreen {
+            let want = hitLevel()
+            if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
+            w.orderFrontRegardless()
+            if curtainDown { curtainWindow?.orderFrontRegardless() }
+        }
+
+        if let w = mugWindow, !editing, !editingMug, !editingScreen {
             let want = hitLevel()
             if Int(w.level.rawValue) != want { w.level = NSWindow.Level(rawValue: want) }
             w.orderFrontRegardless()
@@ -1612,17 +1833,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         let want = FileManager.default.fileExists(atPath: editFlag)
         if want && !editing { startEditing() }
 
-        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug {
+        if FileManager.default.fileExists(atPath: screenEditFlag), !editing, !editingMug, !editingScreen {
+            try? FileManager.default.removeItem(atPath: screenEditFlag)
+            startScreenEditing()
+        }
+
+        if FileManager.default.fileExists(atPath: mugEditFlag), !editing, !editingMug, !editingScreen {
             try? FileManager.default.removeItem(atPath: mugEditFlag)
             startMugEditing()
         }
 
-        if FileManager.default.fileExists(atPath: menuFlag), !editing, !editingMug {
+        if FileManager.default.fileExists(atPath: menuFlag), !editing, !editingMug, !editingScreen {
             try? FileManager.default.removeItem(atPath: menuFlag)
             showChannelMenu(at: menuAnchor())
         }
 
-        if FileManager.default.fileExists(atPath: curtainFlag), !editing, !editingMug {
+        if FileManager.default.fileExists(atPath: curtainFlag), !editing, !editingMug, !editingScreen {
             try? FileManager.default.removeItem(atPath: curtainFlag)
             toggleCurtain()
         }
