@@ -681,13 +681,11 @@ enum Debug {
     }
 }
 
-// MARK: - 点电视换台（隐形命中窗）
+// MARK: - 电视区域的鼠标事件不再拦截（换台只走菜单栏「节目单」）
 
 final class HitView: NSView {
     var quad: [CGPoint] = []              // 屏幕坐标，左上原点
-    var onTripleClick: ((NSPoint) -> Void)?
     var onDoubleClick: (() -> Void)?      // 只有幕布命中窗用（双击收起幕布）
-    private var taps: [Date] = []         // 自己数三击，不依赖 clickCount
 
     override var acceptsFirstResponder: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -700,18 +698,6 @@ final class HitView: NSView {
     override func mouseDown(with event: NSEvent) {
         let sp = window?.convertPoint(toScreen: event.locationInWindow) ?? .zero
         Debug.log("click n=\(event.clickCount) screen=(\(Int(sp.x)),\(Int(sp.y)))")
-
-        // 三击判定：1.6s 内连点三下即算，clickCount 只作参考
-        let now = Date()
-        taps = taps.filter { now.timeIntervalSince($0) < 1.6 }
-        taps.append(now)
-
-        if event.clickCount >= 3 || taps.count >= 3 {
-            taps.removeAll()
-            Debug.log("triple -> menu")
-            onTripleClick?(NSEvent.mouseLocation)
-            return
-        }
         if event.clickCount == 2 {
             Debug.log("double -> curtain up")
             onDoubleClick?()
@@ -909,8 +895,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     var renderer = TVRenderer()
     var editView: EditView!
     var config = TVConfig.load()
-    var hitWindow: NSWindow?
-    var hitView: HitView?
     var statusItem: NSStatusItem?
     var statusMenu: NSMenu?
     private var statusPoppingUp = false
@@ -956,7 +940,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     let screenNudgeFlag = ("~/Library/Application Support/WallTV/screenfit.on" as NSString).expandingTildeInPath
     private var editing = false
     private var globalMonitor: Any?
-    private var globalTaps: [Date] = []
     private var lastPowerFlip = Date.distantPast
     private var tick = 0
     private var timer: Timer?
@@ -980,27 +963,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         return inside
     }
 
-    /// 兜底：即使命中窗收不到点击，也能靠全局鼠标监听发现"在电视上连点三下"
+    /// 兜底：即使杯子的命中窗收不到点击，也能靠全局鼠标监听发现"点在马克杯上"
     func installGlobalClickWatcher() {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
             guard let self, !self.editing else { return }
-            let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
-            let poly = self.config.quad.map { CGPoint(x: $0.x, y: screen.frame.maxY - $0.y) }
             let p = NSEvent.mouseLocation
             // 杯子的兜底：命中窗没接住时，靠全局监听照样能开关电视
             if self.mugRect().insetBy(dx: -10, dy: -10).contains(p) {
                 Debug.log("global click in mug")
                 self.togglePower()
-                return
-            }
-            guard Self.pointInQuad(poly, p) else { return }
-            let now = Date()
-            self.globalTaps = self.globalTaps.filter { now.timeIntervalSince($0) < 1.6 }
-            self.globalTaps.append(now)
-            Debug.log("global click in tv n=\(self.globalTaps.count)")
-            if self.globalTaps.count >= 3 {
-                self.globalTaps.removeAll()
-                self.showChannelMenu(at: p)
             }
         }
         Debug.log("global monitor=\(globalMonitor != nil)")
@@ -1160,7 +1131,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
         window.contentView = view
         window.orderFrontRegardless()
-        renderer.onQuadChange = { [weak self] q in self?.syncHitWindow(q) }
         renderer.onFrame = { [weak self] img in
             guard let self else { return }
             self.pushCurtainFrame(img)
@@ -1538,7 +1508,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     }
 
     private func finishCurtainLanding() {
-        hitWindow?.orderOut(nil)          // 幕布在前面，双击要落到幕布上
         buildCurtainHit()
         Debug.log("curtain landed")
     }
@@ -1606,7 +1575,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         curtainAnimating = false
         curtainWindow?.orderOut(nil)
         curtainWindow = nil
-        hitWindow?.orderFrontRegardless()
         Debug.log("curtain up")
     }
 
@@ -1716,30 +1684,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
     }
 
     /// 隐形命中窗：跟电视同尺寸，只为接住点电视的鼠标事件
-    func buildHitWindow(_ quad: [CGPoint]) {
-        let screen = NSScreen.screens.first { $0.frame.minX == 0 } ?? NSScreen.main!
-        let minX = quad.map { $0.x }.min()!, maxX = quad.map { $0.x }.max()!
-        let minY = quad.map { $0.y }.min()!, maxY = quad.map { $0.y }.max()!
-        let frame = NSRect(x: minX, y: screen.frame.maxY - maxY,
-                           width: maxX - minX, height: maxY - minY)
-        let w = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        w.isOpaque = false
-        w.backgroundColor = .clear
-        w.hasShadow = false
-        w.ignoresMouseEvents = false
-        w.isMovable = false
-        w.level = NSWindow.Level(rawValue: hitLevel())
-
-        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenNone]
-        let v = HitView(frame: NSRect(origin: .zero, size: frame.size))
-        v.quad = quad
-        v.onTripleClick = { [weak self] p in self?.showChannelMenu(at: p) }
-        w.contentView = v
-        w.orderFrontRegardless()
-        hitWindow = w
-        hitView = v
-        Debug.log("hit window level=\(hitLevel()) frame=\(frame)")
-    }
 
     /// 桌面在前台时把命中窗抬到 0，保证点击一定能落到它身上；
     /// 其它 App 在前台时留在壁纸层上方，避免挡住正常窗口。
@@ -1753,13 +1697,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         return frontIsDesktop() ? 0 : base + 3
     }
 
-    func syncHitWindow(_ quad: [CGPoint]) {
-        hitWindow?.orderOut(nil)
-        hitWindow = nil
-        hitView = nil
-        guard !editing else { return }
-        buildHitWindow(quad)
-    }
 
     // MARK: 节目单
 
@@ -1795,7 +1732,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         config.save()
         renderer.play(config.channels[sender.tag])
         // 切台后把命中窗再顶一次，免得被桌面盖回去
-        hitWindow?.orderFrontRegardless()
     }
 
     // MARK: 菜单栏图标（点击换台的保底入口）
@@ -1896,7 +1832,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         guard !lampEditViews.isEmpty else { return }
         editingLamps = true
         for w in lampWindows { w.orderOut(nil) }
-        hitWindow?.orderOut(nil); hitWindow = nil; hitView = nil
         mugWindow?.orderOut(nil); mugWindow = nil
         curtainWindow?.orderOut(nil); curtainWindow = nil
         caseWindow?.orderOut(nil); caseWindow = nil
@@ -1941,7 +1876,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         guard !editing, !editingMug, !editingScreen, !curtainAnimating else { return }
         editingScreen = true
         for w in lampWindows { w.orderOut(nil) }
-        hitWindow?.orderOut(nil); hitWindow = nil; hitView = nil
         mugWindow?.orderOut(nil); mugWindow = nil
         curtainWindow?.orderOut(nil); curtainWindow = nil
         caseWindow?.orderOut(nil); caseWindow = nil
@@ -1978,7 +1912,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
             curtainContainer?.isHidden = true
             curtainCassette?.isHidden = true
             curtainCord?.isHidden = true
-            buildHitWindow(config.quad)
         }
         Debug.log("screen edit end down=\(curtainDown)")
     }
@@ -1987,9 +1920,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         guard !editing else { return }
         editingMug = true
         for w in lampWindows { w.orderOut(nil) }
-        hitWindow?.orderOut(nil)
-        hitWindow = nil
-        hitView = nil
         mugWindow?.orderOut(nil)
         mugWindow = nil
         mugEditView.center = CGPoint(x: config.mug[0], y: config.mug[1])
@@ -2064,16 +1994,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
         }
 
         // 让命中窗一直待在自己该在的层级、别被桌面盖住（幕布放下时让位给幕布）
-        if let w = hitWindow, !editing, !editingMug, !editingLamps, !curtainDown, !curtainAnimating {
-            let want = hitLevel()
-            if Int(w.level.rawValue) != want {
-                w.level = NSWindow.Level(rawValue: want)
-                w.orderFrontRegardless()
-                Debug.log("hit level -> \(want)")
-            } else if want != 0 {
-                w.orderFrontRegardless()
-            }
-        }
 
         // 幕布的命中窗（双击收起）
         if let w = curtainWindow, !editing, !editingMug, !editingLamps {
@@ -2142,9 +2062,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, CAAnim
 
     func startEditing() {
         editing = true
-        hitWindow?.orderOut(nil)
-        hitWindow = nil
-        hitView = nil
         mugWindow?.orderOut(nil)
         mugWindow = nil
         for w in lampWindows { w.orderOut(nil) }
